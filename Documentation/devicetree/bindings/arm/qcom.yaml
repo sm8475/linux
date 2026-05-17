@@ -1170,6 +1170,12 @@ properties:
 
       - items:
           - enum:
+              - motorola,bronco
+          - const: qcom,sm8475
+          - const: qcom,sm8450
+
+      - items:
+          - enum:
               - qcom,sm8550-hdk
               - qcom,sm8550-mtp
               - qcom,sm8550-qrd
