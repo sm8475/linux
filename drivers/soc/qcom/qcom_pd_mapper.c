@@ -596,6 +596,17 @@ static const struct qcom_pdm_domain_data *sm8350_domains[] = {
 	NULL,
 };
 
+static const struct qcom_pdm_domain_data *sm8475_domains[] = {
+	&adsp_audio_pd,
+	&adsp_root_pd,
+	&adsp_charger_pd,
+	&cdsp_root_pd,
+	&mpss_root_pd_gps_pdr,
+	&slpi_root_pd,
+	&slpi_sensor_pd,
+	NULL,
+};
+
 static const struct qcom_pdm_domain_data *sm8550_domains[] = {
 	&adsp_audio_pd,
 	&adsp_root_pd,
@@ -660,6 +671,7 @@ static const struct of_device_id qcom_pdm_domains[] __maybe_unused = {
 	{ .compatible = "qcom,sm8250", .data = sm8250_domains, },
 	{ .compatible = "qcom,sm8350", .data = sm8350_domains, },
 	{ .compatible = "qcom,sm8450", .data = sm8350_domains, },
+	{ .compatible = "qcom,sm8475", .data = sm8475_domains, },
 	{ .compatible = "qcom,sm8550", .data = sm8550_domains, },
 	{ .compatible = "qcom,sm8650", .data = sm8550_domains, },
 	{ .compatible = "qcom,sm8750", .data = sm8550_domains, },
