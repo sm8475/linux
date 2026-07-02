@@ -44,6 +44,10 @@ properties:
           - const: qcom,qcm6490-pmic-glink
           - const: qcom,pmic-glink
       - items:
+          - const: qcom,sm8475-pmic-glink
+          - const: qcom,sm8450-pmic-glink
+          - const: qcom,pmic-glink
+      - items:
           - enum:
               - qcom,eliza-pmic-glink
               - qcom,milos-pmic-glink
