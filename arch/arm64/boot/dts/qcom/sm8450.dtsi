@@ -788,7 +788,12 @@
 		};
 
 		tz_stat_mem: memory@e8800000 {
-			reg = <0x0 0xe8800000 0x0 0x100000>;
+			reg = <0x0 0xe8800000 0x0 0xc2000>;
+			no-map;
+		};
+
+		tz_stat_mem2: memory@e88c3000 {
+			reg = <0x0 0xe88c3000 0x0 0x3d000>;
 			no-map;
 		};
 
