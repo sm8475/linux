@@ -110,7 +110,12 @@ static int iris_scale_clocks(struct iris_inst *inst)
 		data_size = max(data_size, buf->data_size);
 	}
 
-	inst->max_input_data_size = data_size;
+	/*
+	 * With no input queued, the hardware can still be busy with the inputs it
+	 * has read. Keep the votes of the session as they are.
+	 */
+	if (data_size)
+		inst->max_input_data_size = data_size;
 	if (!inst->max_input_data_size)
 		return 0;
 

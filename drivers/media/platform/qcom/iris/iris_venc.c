@@ -220,6 +220,105 @@ int iris_venc_try_fmt(struct iris_inst *inst, struct v4l2_format *f)
 	return 0;
 }
 
+struct iris2_level_limit {
+	u32 picture;
+	u32 per_second;
+	u8 level;
+};
+
+/* Annex A limits in macroblocks (AVC) or luma samples (HEVC). */
+static const struct iris2_level_limit iris2_avc_levels[] = {
+	{     99,    1485, V4L2_MPEG_VIDEO_H264_LEVEL_1_0 },
+	{    396,    3000, V4L2_MPEG_VIDEO_H264_LEVEL_1_1 },
+	{    396,    6000, V4L2_MPEG_VIDEO_H264_LEVEL_1_2 },
+	{    396,   11880, V4L2_MPEG_VIDEO_H264_LEVEL_1_3 },
+	{    792,   19800, V4L2_MPEG_VIDEO_H264_LEVEL_2_1 },
+	{   1620,   20250, V4L2_MPEG_VIDEO_H264_LEVEL_2_2 },
+	{   1620,   40500, V4L2_MPEG_VIDEO_H264_LEVEL_3_0 },
+	{   3600,  108000, V4L2_MPEG_VIDEO_H264_LEVEL_3_1 },
+	{   5120,  216000, V4L2_MPEG_VIDEO_H264_LEVEL_3_2 },
+	{   8192,  245760, V4L2_MPEG_VIDEO_H264_LEVEL_4_0 },
+	{   8704,  522240, V4L2_MPEG_VIDEO_H264_LEVEL_4_2 },
+	{  22080,  589824, V4L2_MPEG_VIDEO_H264_LEVEL_5_0 },
+	{  36864,  983040, V4L2_MPEG_VIDEO_H264_LEVEL_5_1 },
+	{  36864, 2073600, V4L2_MPEG_VIDEO_H264_LEVEL_5_2 },
+	{ 139264, 4177920, V4L2_MPEG_VIDEO_H264_LEVEL_6_0 },
+};
+
+static const struct iris2_level_limit iris2_hevc_levels[] = {
+	{    36864,     552960, V4L2_MPEG_VIDEO_HEVC_LEVEL_1 },
+	{   122880,    3686400, V4L2_MPEG_VIDEO_HEVC_LEVEL_2 },
+	{   245760,    7372800, V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1 },
+	{   552960,   16588800, V4L2_MPEG_VIDEO_HEVC_LEVEL_3 },
+	{   983040,   33177600, V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1 },
+	{  2228224,   66846720, V4L2_MPEG_VIDEO_HEVC_LEVEL_4 },
+	{  2228224,  133693440, V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1 },
+	{  8912896,  267386880, V4L2_MPEG_VIDEO_HEVC_LEVEL_5 },
+	{  8912896,  534773760, V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1 },
+	{  8912896, 1069547520, V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2 },
+	{ 35651584, 1069547520, V4L2_MPEG_VIDEO_HEVC_LEVEL_6 },
+	{ 35651584, 2139095040, V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1 },
+	{ 35651584, 4278190080U, V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2 },
+};
+
+/*
+ * GStreamer may pick the lowest level before S_FMT. Use the same coded
+ * dimensions as HFI, excluding the raw queue's extra stride padding.
+ * Preserve a higher explicit level and never rewrite a running SPS.
+ */
+static int iris2_update_level(struct iris_inst *inst, u32 fps, bool final)
+{
+	const struct iris2_level_limit *limits;
+	struct v4l2_ctrl *ctrl;
+	u32 w, h, min_size, n, i, id, cap;
+	u64 rate;
+
+	if (!iris2_encoder(inst))
+		return 0;
+
+	switch (inst->codec) {
+	case V4L2_PIX_FMT_H264:
+		w = DIV_ROUND_UP(inst->enc_scale_width, 16);
+		h = DIV_ROUND_UP(inst->enc_scale_height, 16);
+		limits = iris2_avc_levels;
+		n = ARRAY_SIZE(iris2_avc_levels);
+		id = V4L2_CID_MPEG_VIDEO_H264_LEVEL;
+		cap = LEVEL_H264;
+		break;
+	case V4L2_PIX_FMT_HEVC:
+		w = ALIGN(inst->enc_scale_width, 32);
+		h = ALIGN(inst->enc_scale_height, 32);
+		limits = iris2_hevc_levels;
+		n = ARRAY_SIZE(iris2_hevc_levels);
+		id = V4L2_CID_MPEG_VIDEO_HEVC_LEVEL;
+		cap = LEVEL_HEVC;
+		break;
+	default:
+		return 0;
+	}
+
+	rate = (u64)w * h * fps;
+	min_size = max(w * h, DIV_ROUND_UP(max(w, h) * max(w, h), 8U));
+	for (i = 0; i < n; i++) {
+		if (limits[i].picture >= min_size && limits[i].per_second >= rate)
+			break;
+	}
+
+	/* Geometry and rate may arrive in either order. */
+	if (i == n)
+		return final ? -ERANGE : 0;
+
+	if (final || vb2_is_streaming(v4l2_m2m_get_src_vq(inst->m2m_ctx)))
+		return inst->fw_caps[cap].value >= limits[i].level ? 0 : -ERANGE;
+
+	ctrl = v4l2_ctrl_find(&inst->ctrl_handler, id);
+	if (!ctrl)
+		return -EINVAL;
+
+	return v4l2_ctrl_modify_range(ctrl, limits[i].level, ctrl->maximum,
+				      ctrl->menu_skip_mask, limits[i].level);
+}
+
 static int iris_venc_s_fmt_output(struct iris_inst *inst, struct v4l2_format *f)
 {
 	struct v4l2_format *fmt;
@@ -266,12 +365,13 @@ static int iris_venc_s_fmt_output(struct iris_inst *inst, struct v4l2_format *f)
 	inst->codec = f->fmt.pix_mp.pixelformat;
 	memcpy(f, fmt, sizeof(struct v4l2_format));
 
-	return 0;
+	return iris2_update_level(inst, inst->frame_rate, false);
 }
 
 static int iris_venc_s_fmt_input(struct iris_inst *inst, struct v4l2_format *f)
 {
 	struct v4l2_format *fmt, *output_fmt;
+	int ret;
 
 	iris_venc_try_fmt(inst, f);
 
@@ -315,12 +415,14 @@ static int iris_venc_s_fmt_input(struct iris_inst *inst, struct v4l2_format *f)
 		inst->crop.width = fmt->fmt.pix_mp.width;
 		inst->crop.height = fmt->fmt.pix_mp.height;
 
-		iris_venc_s_fmt_output(inst, output_fmt);
+		ret = iris_venc_s_fmt_output(inst, output_fmt);
+	} else {
+		ret = iris2_update_level(inst, inst->frame_rate, false);
 	}
 
 	memcpy(f, fmt, sizeof(struct v4l2_format));
 
-	return 0;
+	return ret;
 }
 
 int iris_venc_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
@@ -398,11 +500,9 @@ int iris_venc_s_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
 	struct vb2_queue *src_q = v4l2_m2m_get_src_vq(inst->m2m_ctx);
 	struct vb2_queue *dst_q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
 	struct v4l2_fract *timeperframe = NULL;
-	u32 default_rate = DEFAULT_FPS;
 	bool is_frame_rate = false;
-	u32 fps, max_rate;
-
-	int ret = 0;
+	u32 fps, max_rate, other_rate;
+	int ret;
 
 	if (s_parm->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		timeperframe = &s_parm->parm.output.timeperframe;
@@ -419,49 +519,56 @@ int iris_venc_s_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
 		if (!timeperframe->numerator)
 			timeperframe->numerator = 1;
 		if (!timeperframe->denominator)
-			timeperframe->denominator = default_rate;
+			timeperframe->denominator = DEFAULT_FPS;
 	}
 
 	fps = timeperframe->denominator / timeperframe->numerator;
 	if (!fps)
 		return -EINVAL;
 
-	if (fps > max_rate) {
-		ret = -ENOMEM;
-		goto reset_rate;
-	}
+	if (fps > max_rate)
+		return -ENOMEM;
 
-	if (is_frame_rate)
-		inst->frame_rate = fps;
-	else
-		inst->operating_rate = fps;
+	guard(mutex)(&inst->lock);
+	/*
+	 * Two encoders must not both spend the same remaining capacity.
+	 * Keep core->lock out of the level control callback.
+	 */
+	guard(mutex)(&inst->core->rate_lock);
 
-	if ((s_parm->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && vb2_is_streaming(src_q)) ||
-	    (s_parm->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && vb2_is_streaming(dst_q))) {
+	if (iris2_encoder(inst) ? inst->prepared_queues :
+	    vb2_is_streaming(is_frame_rate ? dst_q : src_q)) {
 		ret = iris_check_core_mbpf(inst);
 		if (ret)
-			goto reset_rate;
-		ret = iris_check_core_mbps(inst);
+			return ret;
+
+		other_rate = is_frame_rate ? inst->operating_rate : inst->frame_rate;
+		ret = iris_check_core_mbps(inst, max(fps, other_rate));
 		if (ret)
-			goto reset_rate;
+			return ret;
 	}
+
+	if (is_frame_rate) {
+		ret = iris2_update_level(inst, fps, vb2_is_streaming(src_q));
+		if (ret)
+			return ret;
+
+		inst->frame_rate = fps;
+	} else {
+		inst->operating_rate = fps;
+	}
+
+	if (iris2_encoder(inst))
+		iris2_update_mbps(inst);
 
 	return 0;
-
-reset_rate:
-	if (ret) {
-		if (is_frame_rate)
-			inst->frame_rate = default_rate;
-		else
-			inst->operating_rate = default_rate;
-	}
-
-	return ret;
 }
 
 int iris_venc_g_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
 {
 	struct v4l2_fract *timeperframe = NULL;
+
+	guard(mutex)(&inst->lock);
 
 	if (s_parm->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		timeperframe = &s_parm->parm.output.timeperframe;
@@ -481,6 +588,10 @@ int iris_venc_g_param(struct iris_inst *inst, struct v4l2_streamparm *s_parm)
 int iris_venc_streamon_input(struct iris_inst *inst)
 {
 	int ret;
+
+	ret = iris2_update_level(inst, inst->frame_rate, true);
+	if (ret)
+		return ret;
 
 	ret = iris_set_properties(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 	if (ret)

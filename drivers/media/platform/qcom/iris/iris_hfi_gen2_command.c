@@ -199,7 +199,12 @@ static int iris_hfi_gen2_set_bitstream_resolution(struct iris_inst *inst, u32 pl
 	if (inst->domain == DECODER) {
 		width = inst->fmt_src->fmt.pix_mp.width;
 		height = inst->fmt_src->fmt.pix_mp.height;
-		resolution = iris_hfi_get_aligned_resolution(inst, width, height);
+		/*
+		 * This is the size the firmware found in the stream, or the aligned
+		 * one from S_FMT before that. Any other value makes the firmware
+		 * report a source change after every seek.
+		 */
+		resolution = width << 16 | height;
 		inst_hfi_gen2->src_subcr_params.bitstream_resolution = resolution;
 		payload_type = HFI_PAYLOAD_U32;
 	} else {
@@ -231,6 +236,10 @@ static int iris_hfi_gen2_set_crop_offsets(struct iris_inst *inst, u32 plane)
 	u32 bottom_offset, right_offset;
 	u32 left_offset, top_offset;
 	u32 payload[2], codec_align;
+
+	/* Iris2 only accepts cropping on the encoded bitstream port. */
+	if (iris2_encoder(inst) && port == HFI_PORT_RAW)
+		return 0;
 
 	if (inst->domain == DECODER) {
 		if (V4L2_TYPE_IS_OUTPUT(plane)) {
@@ -286,7 +295,7 @@ static int iris_hfi_gen2_set_bit_depth(struct iris_inst *inst, u32 plane)
 {
 	struct iris_inst_hfi_gen2 *inst_hfi_gen2 = to_iris_inst_hfi_gen2(inst);
 	u32 port = iris_hfi_gen2_get_port(inst, plane);
-	u32 bitdepth = BIT_DEPTH_8;
+	u32 bitdepth = inst->fw_caps[BIT_DEPTH].value ? : BIT_DEPTH_8;
 
 	inst_hfi_gen2->src_subcr_params.bit_depth = bitdepth;
 
@@ -321,7 +330,8 @@ static int iris_hfi_gen2_set_coded_frames(struct iris_inst *inst, u32 plane)
 static int iris_hfi_gen2_set_min_output_count(struct iris_inst *inst, u32 plane)
 {
 	struct iris_inst_hfi_gen2 *inst_hfi_gen2 = to_iris_inst_hfi_gen2(inst);
-	u32 min_output = inst->buffers[BUF_OUTPUT].min_count;
+	/* In split mode the client needs fewer buffers than the firmware asked for. */
+	u32 min_output = inst->fw_min_count ? : inst->buffers[BUF_OUTPUT].min_count;
 	u32 port = iris_hfi_gen2_get_port(inst, plane);
 
 	inst_hfi_gen2->src_subcr_params.fw_min_count = min_output;
@@ -339,7 +349,7 @@ static int iris_hfi_gen2_set_picture_order_count(struct iris_inst *inst, u32 pla
 {
 	struct iris_inst_hfi_gen2 *inst_hfi_gen2 = to_iris_inst_hfi_gen2(inst);
 	u32 port = iris_hfi_gen2_get_port(inst, plane);
-	u32 poc = 0;
+	u32 poc = inst->fw_caps[POC].value;
 
 	inst_hfi_gen2->src_subcr_params.pic_order_cnt = poc;
 
@@ -383,6 +393,13 @@ static int iris_hfi_gen2_set_colorspace(struct iris_inst *inst, u32 plane)
 	color_info = iris_hfi_gen2_get_color_info(matrix_coeff, transfer_char, primaries,
 						  colour_description_present_flag, full_range,
 						  video_format, video_signal_type_present_flag);
+
+	/*
+	 * Once the firmware has reported the stream, give it back its own value.
+	 * The V4L2 fields cannot hold all of it, and a difference is a source change.
+	 */
+	if (inst->fw_min_count)
+		color_info = inst_hfi_gen2->src_subcr_params.color_info;
 
 	inst_hfi_gen2->src_subcr_params.color_info = color_info;
 
@@ -832,9 +849,16 @@ static int iris_hfi_gen2_session_open(struct iris_inst *inst)
 
 	if (inst->domain == DECODER) {
 		ret = iris_hfi_gen2_session_set_default_header(inst);
-		if (ret)
-			goto fail_free_packet;
+	} else if (iris2_encoder(inst)) {
+		/* ARP is private to the VPU, but the session itself is not. */
+		u32 secure = 0;
+
+		ret = iris_hfi_gen2_session_set_property(inst, HFI_PROP_SECURE,
+							 HFI_HOST_FLAGS_NONE, HFI_PORT_NONE,
+							 HFI_PAYLOAD_U32, &secure, sizeof(secure));
 	}
+	if (ret)
+		goto fail_free_packet;
 
 	return 0;
 
@@ -1050,6 +1074,11 @@ static int iris_hfi_gen2_subscribe_change_param(struct iris_inst *inst, u32 plan
 	return 0;
 }
 
+/* Needed to flag key frames in the encoded stream. */
+static const u32 enc_output_prop[] = {
+	HFI_PROP_PICTURE_TYPE,
+};
+
 static int iris_hfi_gen2_subscribe_property(struct iris_inst *inst, u32 plane)
 {
 	struct iris_core *core = inst->core;
@@ -1059,10 +1088,13 @@ static int iris_hfi_gen2_subscribe_property(struct iris_inst *inst, u32 plane)
 
 	payload[0] = HFI_MODE_PROPERTY;
 
-	if (inst->domain == ENCODER)
-		return 0;
+	if (inst->domain == ENCODER) {
+		if (V4L2_TYPE_IS_OUTPUT(plane))
+			return 0;
 
-	if (V4L2_TYPE_IS_OUTPUT(plane)) {
+		subcribe_prop = enc_output_prop;
+		subscribe_prop_size = ARRAY_SIZE(enc_output_prop);
+	} else if (V4L2_TYPE_IS_OUTPUT(plane)) {
 		subscribe_prop_size = core->iris_firmware_data->dec_input_prop_size;
 		subcribe_prop = core->iris_firmware_data->dec_input_prop;
 	} else {
@@ -1154,7 +1186,15 @@ static int iris_hfi_gen2_session_stop(struct iris_inst *inst, u32 plane)
 	if (ret)
 		return ret;
 
-	return iris_wait_for_session_response(inst, false);
+	if (!V4L2_TYPE_IS_CAPTURE(plane))
+		return iris_wait_for_session_response(inst, false);
+
+	/* The response handler runs while the wait drops inst->lock. */
+	inst_hfi_gen2->capture_stopping = true;
+	ret = iris_wait_for_session_response(inst, false);
+	inst_hfi_gen2->capture_stopping = false;
+
+	return ret;
 }
 
 static int iris_hfi_gen2_session_pause(struct iris_inst *inst, u32 plane)
@@ -1175,10 +1215,10 @@ static int iris_hfi_gen2_session_pause(struct iris_inst *inst, u32 plane)
 					inst_hfi_gen2->packet->size);
 }
 
-static int iris_hfi_gen2_session_resume_drc(struct iris_inst *inst, u32 plane)
+static int iris_hfi_gen2_session_resume(struct iris_inst *inst, u32 plane, u32 reason)
 {
 	struct iris_inst_hfi_gen2 *inst_hfi_gen2 = to_iris_inst_hfi_gen2(inst);
-	u32 payload = HFI_CMD_SETTINGS_CHANGE;
+	bool no_payload = inst->core->iris_platform_data->resume_without_payload;
 
 	iris_hfi_gen2_packet_session_command(inst,
 					     HFI_CMD_RESUME,
@@ -1186,31 +1226,22 @@ static int iris_hfi_gen2_session_resume_drc(struct iris_inst *inst, u32 plane)
 					     HFI_HOST_FLAGS_INTR_REQUIRED),
 					     iris_hfi_gen2_get_port(inst, plane),
 					     inst->session_id,
-					     HFI_PAYLOAD_U32,
-					     &payload,
-					     sizeof(u32));
+					     no_payload ? HFI_PAYLOAD_NONE : HFI_PAYLOAD_U32,
+					     no_payload ? NULL : &reason,
+					     no_payload ? 0 : sizeof(reason));
 
 	return iris_hfi_queue_cmd_write(inst->core, inst_hfi_gen2->packet,
 					inst_hfi_gen2->packet->size);
 }
 
+static int iris_hfi_gen2_session_resume_drc(struct iris_inst *inst, u32 plane)
+{
+	return iris_hfi_gen2_session_resume(inst, plane, HFI_CMD_SETTINGS_CHANGE);
+}
+
 static int iris_hfi_gen2_session_resume_drain(struct iris_inst *inst, u32 plane)
 {
-	struct iris_inst_hfi_gen2 *inst_hfi_gen2 = to_iris_inst_hfi_gen2(inst);
-	u32 payload = HFI_CMD_DRAIN;
-
-	iris_hfi_gen2_packet_session_command(inst,
-					     HFI_CMD_RESUME,
-					     (HFI_HOST_FLAGS_RESPONSE_REQUIRED |
-					     HFI_HOST_FLAGS_INTR_REQUIRED),
-					     iris_hfi_gen2_get_port(inst, plane),
-					     inst->session_id,
-					     HFI_PAYLOAD_U32,
-					     &payload,
-					     sizeof(u32));
-
-	return iris_hfi_queue_cmd_write(inst->core, inst_hfi_gen2->packet,
-					inst_hfi_gen2->packet->size);
+	return iris_hfi_gen2_session_resume(inst, plane, HFI_CMD_DRAIN);
 }
 
 static int iris_hfi_gen2_session_drain(struct iris_inst *inst, u32 plane)
@@ -1303,7 +1334,8 @@ static void iris_hfi_gen2_get_buffer(u32 domain, struct iris_buffer *buffer,
 	buf->data_size = buffer->data_size;
 	if (buffer->attr & BUF_ATTR_PENDING_RELEASE)
 		buf->flags |= HFI_BUF_HOST_FLAG_RELEASE;
-	buf->flags |= HFI_BUF_HOST_FLAGS_CB_NON_SECURE;
+	if (!buffer->arp)
+		buf->flags |= HFI_BUF_HOST_FLAGS_CB_NON_SECURE;
 	buf->timestamp = buffer->timestamp;
 }
 
@@ -1315,7 +1347,7 @@ static int iris_hfi_gen2_session_queue_buffer(struct iris_inst *inst, struct iri
 	int ret;
 
 	iris_hfi_gen2_get_buffer(inst->domain, buffer, &hfi_buffer);
-	if (buffer->type == BUF_COMV) {
+	if (buffer->type == BUF_COMV && !iris2_encoder(inst)) {
 		ret = iris_hfi_gen2_set_num_comv(inst);
 		if (ret)
 			return ret;

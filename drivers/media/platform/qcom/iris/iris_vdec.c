@@ -306,10 +306,13 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		inst->buffers[BUF_OUTPUT].min_count = iris_vpu_buf_count(inst, BUF_OUTPUT);
 		inst->buffers[BUF_OUTPUT].size = fmt->fmt.pix_mp.plane_fmt[0].sizeimage;
 
-		inst->crop.top = 0;
-		inst->crop.left = 0;
-		inst->crop.width = f->fmt.pix_mp.width;
-		inst->crop.height = f->fmt.pix_mp.height;
+		/* Once the input streams, the crop is the one from the bitstream. */
+		if (!vb2_is_streaming(v4l2_m2m_get_src_vq(inst->m2m_ctx))) {
+			inst->crop.top = 0;
+			inst->crop.left = 0;
+			inst->crop.width = f->fmt.pix_mp.width;
+			inst->crop.height = f->fmt.pix_mp.height;
+		}
 		break;
 	default:
 		return -EINVAL;
@@ -466,12 +469,60 @@ int iris_vdec_qbuf(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf)
 			inst->frame_rate = clamp_t(u32, inst->frame_counter, DEFAULT_FPS,
 						   MAXIMUM_FPS);
 			inst->frame_counter = 0;
+			if (inst->core->iris_platform_data == &sm8450_data) {
+				guard(mutex)(&inst->core->rate_lock);
+				iris2_update_mbps(inst);
+			}
 		}
 	}
 
 	iris_scale_power(inst);
 
 	return iris_queue_buffer(inst, buf);
+}
+
+/*
+ * The firmware of iris2 accepts a resume after a drain, but it then uses reference
+ * buffers again while pictures still need them. Stop and start its output port
+ * instead. The client's buffers stay in the queue and go back to the firmware.
+ */
+static int iris_vdec_restart_output(struct iris_inst *inst)
+{
+	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+	int ret;
+
+	inst->output_restarting = true;
+	ret = hfi_ops->session_stop(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	inst->output_restarting = false;
+	if (ret)
+		goto error;
+
+	/* The wait drops inst->lock, so the session may have failed meanwhile. */
+	if (inst->state != IRIS_INST_STREAMING)
+		return -EIO;
+
+	ret = iris_inst_state_change_streamoff(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	if (ret)
+		goto error;
+
+	ret = iris_vdec_streamon_output(inst);
+	if (ret)
+		goto error;
+
+	ret = iris_queue_internal_deferred_buffers(inst, BUF_DPB);
+	if (ret)
+		goto error;
+
+	ret = iris_queue_deferred_buffers(inst, BUF_OUTPUT);
+	if (ret)
+		goto error;
+
+	return 0;
+
+error:
+	iris_inst_change_state(inst, IRIS_INST_ERROR);
+
+	return ret;
 }
 
 int iris_vdec_start_cmd(struct iris_inst *inst)
@@ -505,6 +556,10 @@ int iris_vdec_start_cmd(struct iris_inst *inst)
 	} else if (inst->sub_state & IRIS_INST_SUB_DRAIN &&
 		   inst->sub_state & IRIS_INST_SUB_DRAIN_LAST) {
 		vb2_clear_last_buffer_dequeued(dst_vq);
+		if (inst->core->iris_platform_data->restart_output_after_drain &&
+		    inst->state == IRIS_INST_STREAMING)
+			return iris_vdec_restart_output(inst);
+
 		clear_sub_state = IRIS_INST_SUB_DRAIN | IRIS_INST_SUB_DRAIN_LAST;
 		if (inst->sub_state & IRIS_INST_SUB_INPUT_PAUSE) {
 			if (hfi_ops->session_resume_drain) {

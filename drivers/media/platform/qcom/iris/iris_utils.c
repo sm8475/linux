@@ -124,16 +124,33 @@ int iris_check_core_mbpf(struct iris_inst *inst)
 	return 0;
 }
 
-int iris_check_core_mbps(struct iris_inst *inst)
+/* Snapshot the load without taking other instances' locks or reading their queues. */
+void iris2_update_mbps(struct iris_inst *inst)
+{
+	lockdep_assert_held(&inst->core->rate_lock);
+
+	if (inst->prepared_queues)
+		inst->active_mbps = (u64)iris_get_mbpf(inst) *
+				    max(inst->frame_rate, inst->operating_rate);
+}
+
+int iris_check_core_mbps(struct iris_inst *inst, u32 candidate_fps)
 {
 	struct iris_core *core = inst->core;
 	struct iris_inst *instance;
-	u32 total_mbps = 0, fps = 0;
+	u64 total_mbps = 0;
+	u32 fps;
 
 	mutex_lock(&core->lock);
 	list_for_each_entry(instance, &core->instances, list) {
-		fps = max(instance->frame_rate, instance->operating_rate);
-		total_mbps += iris_get_mbpf(instance) * fps;
+		if (instance == inst) {
+			total_mbps += (u64)iris_get_mbpf(inst) * candidate_fps;
+		} else if (iris2_encoder(inst)) {
+			total_mbps += instance->active_mbps;
+		} else {
+			fps = max(instance->frame_rate, instance->operating_rate);
+			total_mbps += (u64)iris_get_mbpf(instance) * fps;
+		}
 	}
 	mutex_unlock(&core->lock);
 

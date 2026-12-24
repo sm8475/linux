@@ -219,9 +219,34 @@ int iris_session_streamoff(struct iris_inst *inst, u32 plane)
 	if (ret)
 		goto error;
 
+	/*
+	 * A client may stop the capture queue as soon as it learns of a source
+	 * change. The buffers of the old resolution are back now, with or without
+	 * the last one, so the change is ready for new buffers.
+	 */
+	if (V4L2_TYPE_IS_CAPTURE(plane) && inst->state == IRIS_INST_STREAMING &&
+	    (inst->sub_state & IRIS_INST_SUB_DRC) &&
+	    !(inst->sub_state & IRIS_INST_SUB_DRC_LAST)) {
+		ret = iris_inst_change_sub_state(inst, 0, IRIS_INST_SUB_DRC_LAST);
+		if (ret)
+			goto error;
+	}
+
 	ret = iris_inst_state_change_streamoff(inst, plane);
 	if (ret)
 		goto error;
+
+	/* A stopped session needs no share of the clock and the bandwidth. */
+	if (V4L2_TYPE_IS_OUTPUT(plane))
+		inst->max_input_data_size = 0;
+
+	/* A drain ends when the client stops both queues, complete or not. */
+	if (inst->domain == DECODER && inst->state == IRIS_INST_INIT) {
+		ret = iris_inst_change_sub_state(inst, IRIS_INST_SUB_DRAIN |
+						 IRIS_INST_SUB_DRAIN_LAST, 0);
+		if (ret)
+			goto error;
+	}
 
 	iris_flush_deferred_buffers(inst, buffer_type);
 

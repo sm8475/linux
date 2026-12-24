@@ -56,10 +56,13 @@ struct iris_hfi_session_ops;
  * @metadata_idx: index for metadata buffer
  * @codec: codec type
  * @last_buffer_dequeued: a flag to indicate that last buffer is sent by driver
+ * @output_restarting: output port stops for a restart, keep the returned buffers
  * @last_buf_ns: start time of received input buffer for current one second FPS window
  * @frame_counter: input buffer counter for current one second FPS window
  * @frame_rate: frame rate of current instance
  * @operating_rate: operating rate of current instance
+ * @prepared_queues: Iris2 queues admitted by vb2, protected by core->rate_lock
+ * @active_mbps: Iris2 macroblocks per second, protected by core->rate_lock
  * @hfi_rc_type: rate control type
  * @enc_raw_width: source image width for encoder instance
  * @enc_raw_height: source image height for encoder instance
@@ -104,10 +107,13 @@ struct iris_inst {
 	u32				metadata_idx;
 	u32				codec;
 	bool				last_buffer_dequeued;
+	bool				output_restarting;
 	u64				last_buf_ns;
 	u32				frame_counter;
 	u32				frame_rate;
 	u32				operating_rate;
+	u32				prepared_queues;
+	u64				active_mbps;
 	u32				hfi_rc_type;
 	u32				enc_raw_width;
 	u32				enc_raw_height;
@@ -116,5 +122,10 @@ struct iris_inst {
 	u32				hfi_layer_type;
 	u32				hfi_layer_count;
 };
+
+static inline bool iris2_encoder(const struct iris_inst *inst)
+{
+	return inst->domain == ENCODER && inst->core->iris_platform_data == &sm8450_data;
+}
 
 #endif

@@ -4,10 +4,12 @@
  */
 
 #include <linux/pm_runtime.h>
+#include <linux/workqueue.h>
 
 #include "iris_core.h"
 #include "iris_ctrls.h"
 #include "iris_firmware.h"
+#include "iris_resources.h"
 #include "iris_state.h"
 #include "iris_vpu_common.h"
 
@@ -17,7 +19,7 @@ void iris_core_deinit(struct iris_core *core)
 
 	ret = pm_runtime_resume_and_get(core->dev);
 
-	mutex_lock(&core->lock);
+	iris_acquire_core_lock(core);
 	if (core->state != IRIS_CORE_DEINIT) {
 		iris_fw_unload(core);
 
@@ -27,7 +29,7 @@ void iris_core_deinit(struct iris_core *core)
 		iris_hfi_queues_deinit(core);
 		core->state = IRIS_CORE_DEINIT;
 	}
-	mutex_unlock(&core->lock);
+	iris_release_core_lock(core);
 
 	if (!ret)
 		pm_runtime_put_sync(core->dev);
@@ -55,13 +57,20 @@ int iris_core_init(struct iris_core *core)
 	const struct vpu_ops *vpu_ops = core->iris_platform_data->vpu_ops;
 	int ret;
 
-	mutex_lock(&core->lock);
+	iris_acquire_core_lock(core);
 	if (core->state == IRIS_CORE_INIT) {
 		ret = 0;
 		goto exit;
 	} else if (core->state == IRIS_CORE_ERROR) {
+		/*
+		 * The core is still powered on. Only the error handler
+		 * clears this state, and it powers the core off first.
+		 */
+		if (!delayed_work_pending(&core->sys_error_handler))
+			schedule_delayed_work(&core->sys_error_handler,
+					      msecs_to_jiffies(10));
 		ret = -EINVAL;
-		goto error;
+		goto exit;
 	}
 
 	core->state = IRIS_CORE_INIT;
@@ -96,7 +105,7 @@ int iris_core_init(struct iris_core *core)
 	if (ret)
 		goto error_unload_fw;
 
-	mutex_unlock(&core->lock);
+	iris_release_core_lock(core);
 
 	return iris_wait_for_system_response(core);
 
@@ -109,7 +118,7 @@ error_queue_deinit:
 error:
 	core->state = IRIS_CORE_DEINIT;
 exit:
-	mutex_unlock(&core->lock);
+	iris_release_core_lock(core);
 
 	return ret;
 }

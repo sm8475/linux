@@ -232,6 +232,7 @@ int iris_open(struct file *filp)
 	return 0;
 
 fail_inst_deinit:
+	v4l2_ctrl_handler_free(&inst->ctrl_handler);
 	kfree(inst->fmt_src);
 	kfree(inst->fmt_dst);
 fail_m2m_ctx_release:
@@ -597,6 +598,8 @@ static int iris_dec_cmd(struct file *filp, void *fh,
 	struct iris_inst *inst = iris_get_inst(filp);
 	int ret = 0;
 
+	/* START may wait for the firmware. Keep the queues unchanged until then. */
+	mutex_lock(&inst->ctx_q_lock);
 	mutex_lock(&inst->lock);
 
 	if (dec->cmd != V4L2_DEC_CMD_STOP && dec->cmd != V4L2_DEC_CMD_START) {
@@ -621,6 +624,7 @@ static int iris_dec_cmd(struct file *filp, void *fh,
 
 unlock:
 	mutex_unlock(&inst->lock);
+	mutex_unlock(&inst->ctx_q_lock);
 
 	return ret;
 }
@@ -671,6 +675,8 @@ static const struct v4l2_file_operations iris_v4l2_file_ops = {
 static const struct vb2_ops iris_vb2_ops = {
 	.buf_init                       = iris_vb2_buf_init,
 	.queue_setup                    = iris_vb2_queue_setup,
+	.prepare_streaming              = iris_vb2_prepare_streaming,
+	.unprepare_streaming            = iris_vb2_unprepare_streaming,
 	.start_streaming                = iris_vb2_start_streaming,
 	.stop_streaming                 = iris_vb2_stop_streaming,
 	.buf_prepare                    = iris_vb2_buf_prepare,

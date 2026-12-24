@@ -27,7 +27,7 @@ static bool iris_vpu3x_hw_power_collapsed(struct iris_core *core)
 	return pwr_status ? false : true;
 }
 
-static void iris_vpu3_power_off_hardware(struct iris_core *core)
+void iris_vpu3_power_off_hardware(struct iris_core *core)
 {
 	u32 reg_val = 0, value, i;
 	int ret;
@@ -35,7 +35,8 @@ static void iris_vpu3_power_off_hardware(struct iris_core *core)
 	if (iris_vpu3x_hw_power_collapsed(core))
 		goto disable_power;
 
-	dev_err(core->dev, "video hw is power on\n");
+	/* The usual case after use: only a collapsed core takes the shortcut. */
+	dev_dbg(core->dev, "video hw is power on\n");
 
 	value = readl(core->reg_base + WRAPPER_CORE_CLOCK_CONFIG);
 	if (value)

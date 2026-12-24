@@ -1294,6 +1294,10 @@ static u32 iris_vpu_dec_partial_size(struct iris_inst *inst)
 	u32 height = f->fmt.pix_mp.height;
 	u32 width = f->fmt.pix_mp.width;
 
+	/* The firmware of Iris2 has no AV1 and rejects this buffer. */
+	if (inst->core->iris_platform_data == &sm8450_data)
+		return 0;
+
 	return hfi_buffer_ibc_av1d(width, height);
 }
 
@@ -2047,9 +2051,13 @@ static u32 iris_vpu_enc_scratch2_size(struct iris_inst *inst)
 {
 	u32 frame_height = iris_vpu_enc_get_bitstream_height(inst);
 	u32 frame_width = iris_vpu_enc_get_bitstream_width(inst);
-	u32 num_ref = hfi_buffer_get_recon_count(inst);
 
-	return hfi_buffer_scratch2_enc(frame_width, frame_height, num_ref, false);
+	/* One UBWC surface per picture, including the reconstruction in flight. */
+	if (iris2_encoder(inst))
+		return hfi_buffer_dpb_enc(ALIGN(frame_width, 128), frame_height, false);
+
+	return hfi_buffer_scratch2_enc(frame_width, frame_height,
+				       hfi_buffer_get_recon_count(inst), false);
 }
 
 static u32 iris_vpu_enc_vpss_size(struct iris_inst *inst)
@@ -2613,8 +2621,9 @@ int iris_vpu_buf_count(struct iris_inst *inst, enum iris_buffer_type buffer_type
 	case BUF_LINE:
 	case BUF_PERSIST:
 		return internal_buffer_count(inst, buffer_type);
-	case BUF_SCRATCH_1:
 	case BUF_SCRATCH_2:
+		return iris2_encoder(inst) ? hfi_buffer_get_recon_count(inst) + 1 : 1;
+	case BUF_SCRATCH_1:
 	case BUF_VPSS:
 	case BUF_ARP:
 	case BUF_PARTIAL:

@@ -101,7 +101,8 @@ static int iris_hfi_gen2_get_driver_buffer_flags(struct iris_inst *inst, u32 hfi
 		HFI_GEN2_PICTURE_CRA | HFI_GEN2_PICTURE_BLA;
 	u32 driver_flags = 0;
 
-	if (inst_hfi_gen2->hfi_frame_info.picture_type & HFI_GEN2_PICTURE_NOSHOW)
+	if ((inst_hfi_gen2->hfi_frame_info.picture_type & HFI_GEN2_PICTURE_NOSHOW) &&
+	    inst->codec != V4L2_PIX_FMT_VP9)
 		driver_flags |= V4L2_BUF_FLAG_ERROR;
 	else if (inst_hfi_gen2->hfi_frame_info.picture_type & keyframe)
 		driver_flags |= V4L2_BUF_FLAG_KEYFRAME;
@@ -345,6 +346,34 @@ static int iris_hfi_gen2_handle_input_buffer(struct iris_inst *inst,
 	return 0;
 }
 
+static int iris_recycle_vp9_buffer(struct iris_inst *inst, struct iris_buffer *buf)
+{
+	struct iris_inst_hfi_gen2 *gen2 = to_iris_inst_hfi_gen2(inst);
+	u64 pts = buf->timestamp;
+	int ret;
+
+	buf->attr &= ~BUF_ATTR_DEQUEUED;
+	buf->data_size = 0;
+	buf->timestamp = 0;
+	buf->flags = 0;
+
+	if (gen2->capture_stopping ||
+	    (inst->state != IRIS_INST_STREAMING && inst->state != IRIS_INST_OUTPUT_STREAMING)) {
+		buf->attr |= BUF_ATTR_DEFERRED;
+		return 0;
+	}
+
+	ret = iris_queue_buffer(inst, buf);
+	if (ret) {
+		/* The surface is still ours. Complete it before failing the session. */
+		buf->flags = V4L2_BUF_FLAG_ERROR;
+		buf->timestamp = pts;
+		buf->attr |= BUF_ATTR_DEQUEUED;
+	}
+
+	return ret;
+}
+
 static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
 					      struct iris_hfi_buffer *hfi_buffer)
 {
@@ -353,6 +382,18 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
 	struct iris_buffer *buf;
 	bool found = false;
 	int ret;
+
+	/*
+	 * Older firmware has no PSC_LAST flag and marks the last buffer of the
+	 * old resolution with LAST as well. A drain only ends after the source
+	 * change does, so until then LAST belongs to the source change.
+	 */
+	if ((hfi_buffer->flags & HFI_BUF_FW_FLAG_LAST) &&
+	    (inst->sub_state & IRIS_INST_SUB_DRC) &&
+	    !(inst->sub_state & IRIS_INST_SUB_DRC_LAST)) {
+		hfi_buffer->flags &= ~HFI_BUF_FW_FLAG_LAST;
+		hfi_buffer->flags |= HFI_BUF_FW_FLAG_PSC_LAST;
+	}
 
 	if (hfi_buffer->flags & HFI_BUF_FW_FLAG_LAST) {
 		ret = iris_inst_sub_state_change_drain_last(inst);
@@ -381,6 +422,12 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
 	if (!(buf->attr & BUF_ATTR_QUEUED))
 		return -EINVAL;
 
+	if (inst->output_restarting) {
+		buf->attr &= ~BUF_ATTR_QUEUED;
+		buf->attr |= BUF_ATTR_DEFERRED;
+		return 0;
+	}
+
 	buf->data_offset = hfi_buffer->data_offset;
 	buf->data_size = hfi_buffer->data_size;
 	buf->timestamp = hfi_buffer->timestamp;
@@ -390,10 +437,19 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
 
 	buf->flags = iris_hfi_gen2_get_driver_buffer_flags(inst, hfi_buffer->flags);
 
-	if (!buf->data_size && inst->state == IRIS_INST_STREAMING &&
-	    !(hfi_buffer->flags & HFI_BUF_FW_FLAG_LAST)) {
-		buf->flags |= V4L2_BUF_FLAG_ERROR;
+	if (inst->domain == DECODER && inst->codec == V4L2_PIX_FMT_VP9 &&
+	    (!buf->data_size || (to_iris_inst_hfi_gen2(inst)->hfi_frame_info.picture_type &
+				 HFI_GEN2_PICTURE_NOSHOW))) {
+		buf->data_size = 0;
+		if (inst->state == IRIS_INST_ERROR)
+			buf->flags |= V4L2_BUF_FLAG_ERROR;
+		if (!(buf->flags & (V4L2_BUF_FLAG_ERROR | V4L2_BUF_FLAG_LAST)))
+			return iris_recycle_vp9_buffer(inst, buf);
 	}
+
+	if (!buf->data_size && inst->state == IRIS_INST_STREAMING &&
+	    !(buf->flags & V4L2_BUF_FLAG_LAST))
+		buf->flags |= V4L2_BUF_FLAG_ERROR;
 
 	return 0;
 }
@@ -510,7 +566,9 @@ static int iris_hfi_gen2_handle_session_drain(struct iris_inst *inst,
 {
 	int ret = 0;
 
-	if (!(pkt->flags & HFI_FW_FLAGS_SUCCESS)) {
+	/* A zero-flag DRAIN on Iris2 precedes the last encoded picture. */
+	if ((pkt->flags & (HFI_FW_FLAGS_SYSTEM_ERROR | HFI_FW_FLAGS_SESSION_ERROR)) ||
+	    (!(pkt->flags & HFI_FW_FLAGS_SUCCESS) && (pkt->flags || !iris2_encoder(inst)))) {
 		iris_inst_change_state(inst, IRIS_INST_ERROR);
 		return 0;
 	}

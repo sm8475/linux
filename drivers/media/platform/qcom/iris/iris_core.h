@@ -9,6 +9,7 @@
 #include <linux/types.h>
 #include <linux/dma-mapping.h>
 #include <linux/pm_domain.h>
+#include <linux/wait.h>
 #include <media/v4l2-device.h>
 
 #include "iris_hfi_common.h"
@@ -40,6 +41,7 @@ struct qcom_ubwc_cfg_data;
  * struct iris_core - holds core parameters valid for all instances
  *
  * @dev: reference to device structure
+ * @arp_dev: isolated CP_NON_PIXEL DMA device for Iris2 encoders
  * @reg_base: IO memory base address
  * @irq: iris irq
  * @v4l2_dev: a holder for v4l2 device structure
@@ -69,7 +71,11 @@ struct qcom_ubwc_cfg_data;
  * @command_queue: shared interface queue to send commands to firmware
  * @message_queue: shared interface queue to receive responses from firmware
  * @debug_queue: shared interface queue to receive debug info from firmware
- * @lock: a lock for this strucure
+ * @irq_disabling: an IRQ disable is in progress
+ * @irq_disable_waitqueue: serializes power operations while draining the IRQ
+ * @wdt_irq_enable_pending: watchdog IRQ disable to balance on power-on
+ * @lock: a lock for this structure
+ * @rate_lock: serialize encoder rate checks and updates across instances
  * @response_packet: a pointer to response packet from fw to driver
  * @header_id: id of packet header
  * @packet_id: id of packet
@@ -86,6 +92,7 @@ struct qcom_ubwc_cfg_data;
 
 struct iris_core {
 	struct device				*dev;
+	struct device				*arp_dev;
 	void __iomem				*reg_base;
 	int					irq;
 	struct v4l2_device			v4l2_dev;
@@ -116,6 +123,10 @@ struct iris_core {
 	struct iris_iface_q_info		message_queue;
 	struct iris_iface_q_info		debug_queue;
 	struct mutex				lock; /* lock for core related operations */
+	struct mutex				rate_lock;
+	bool					irq_disabling;
+	wait_queue_head_t			irq_disable_waitqueue;
+	bool					wdt_irq_enable_pending;
 	u8					*response_packet;
 	u32					header_id;
 	u32					packet_id;

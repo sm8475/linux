@@ -13,12 +13,19 @@
 #include "iris_vpu_common.h"
 
 #include "iris_platform_qcs8300.h"
+#include "iris_platform_sm8450.h"
 #include "iris_platform_sm8550.h"
 #include "iris_platform_sm8650.h"
 #include "iris_platform_sm8750.h"
 #include "iris_platform_x1p42100.h"
 
 #define WRAPPER_INTR_STATUS_A2HWD_BMSK		BIT(3)
+
+static const struct iris_firmware_desc iris_vpu20_p4_gen2_desc = {
+	.firmware_data = &iris_hfi_gen2_data,
+	.get_vpu_buffer_size = iris_vpu_buf_size,
+	.fwname = "qcom/vpu/vpu20_4v.mbn",
+};
 
 static const struct iris_firmware_desc iris_vpu30_p4_s6_gen2_desc = {
 	.firmware_data = &iris_hfi_gen2_data,
@@ -121,6 +128,56 @@ const struct iris_platform_data qcs8300_data = {
 	.max_session_count = 16,
 	.max_core_mbpf = ((4096 * 2176) / 256) * 4,
 	.max_core_mbps = (((3840 * 2176) / 256) * 120),
+};
+
+/*
+ * SM8450's VPU2 firmware has no AV1 decoder: handing it an AV1 session makes
+ * the firmware raise a system error (0x05000003), which takes the whole VPU
+ * core down, so AV1 must not be advertised as a supported format here.
+ */
+static const u32 iris_fmts_sm8450_dec[] = {
+	V4L2_PIX_FMT_H264,
+	V4L2_PIX_FMT_HEVC,
+	V4L2_PIX_FMT_VP9,
+};
+
+/*
+ * SM8450 and SM8475 have the Iris2 core with a firmware that speaks the Gen2
+ * HFI. Resource names match SM8550; the clock formula is the one of VPU 2.0.
+ */
+const struct iris_platform_data sm8450_data = {
+	.firmware_desc_gen2 = &iris_vpu20_p4_gen2_desc,
+	.vpu_ops = &sm8450_vpu_ops,
+	.icc_tbl = iris_icc_info_vpu3x,
+	.icc_tbl_size = ARRAY_SIZE(iris_icc_info_vpu3x),
+	.clk_rst_tbl = sm8450_clk_reset_table,
+	.clk_rst_tbl_size = ARRAY_SIZE(sm8450_clk_reset_table),
+	.bw_tbl_dec = sm8450_bw_table_dec,
+	.bw_tbl_dec_size = ARRAY_SIZE(sm8450_bw_table_dec),
+	.pmdomain_tbl = iris_pmdomain_table_vpu3x,
+	.pmdomain_tbl_size = ARRAY_SIZE(iris_pmdomain_table_vpu3x),
+	.opp_pd_tbl = iris_opp_pd_table_vpu3x,
+	.opp_pd_tbl_size = ARRAY_SIZE(iris_opp_pd_table_vpu3x),
+	.clk_tbl = sm8550_clk_table,
+	.clk_tbl_size = ARRAY_SIZE(sm8550_clk_table),
+	.opp_clk_tbl = iris_opp_clk_table_vpu3x,
+	/* Upper bound of DMA address range */
+	.dma_mask = 0xe0000000 - 1,
+	.inst_iris_fmts = iris_fmts_sm8450_dec,
+	.inst_iris_fmts_size = ARRAY_SIZE(iris_fmts_sm8450_dec),
+	.inst_caps = &platform_inst_cap_sm8450,
+	.tz_cp_config_data = tz_cp_config_vpu3,
+	.tz_cp_config_data_size = ARRAY_SIZE(tz_cp_config_vpu3),
+	.slice_caps = &iris_vpu2_vpu3x_slice_caps,
+	.wd_intr_mask = WRAPPER_INTR_STATUS_A2HWD_BMSK,
+	.icc_ib_multiplier = 1,
+	.resume_without_payload = true,
+	.restart_output_after_drain = true,
+	.max_core_mbps = (3840 / 16) * (2176 / 16) * 240,
+	.num_vpp_pipe = 4,
+	.max_session_count = 16,
+	/* Four sessions of 4K or one of 8K: more end in a firmware error. */
+	.max_core_mbpf = ((3840 * 2176) / 256) * 4,
 };
 
 const struct iris_platform_data sm8550_data = {
