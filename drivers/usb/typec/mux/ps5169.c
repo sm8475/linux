@@ -304,6 +304,16 @@ static int ps5169_switch_set(struct typec_switch_dev *sw, enum typec_orientation
 	if (ps5169->orientation != orientation) {
 		ps5169->orientation = orientation;
 
+		/*
+		 * Some firmware (Motorola ThinkPhone) reports a plain USB
+		 * connection only by its orientation. Nobody sets a mode then,
+		 * and the SuperSpeed lanes would stay off. An orientation means
+		 * that something is plugged in, so start with USB.
+		 */
+		if (orientation != TYPEC_ORIENTATION_NONE &&
+		    ps5169->mode == TYPEC_STATE_SAFE)
+			ps5169->mode = TYPEC_STATE_USB;
+
 		ret = ps5169_set(ps5169);
 	}
 
@@ -326,7 +336,7 @@ static int ps5169_retimer_set(struct typec_retimer *retimer, struct typec_retime
 		if (state->alt)
 			ps5169->svid = state->alt->svid;
 		else
-			ps5169->svid = 0; // No SVID
+			ps5169->svid = 0;
 
 		ret = ps5169_set(ps5169);
 	}

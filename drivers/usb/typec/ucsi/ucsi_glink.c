@@ -7,12 +7,20 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/gpio/consumer.h>
 #include <linux/soc/qcom/pmic_glink.h>
 #include "ucsi.h"
+
+/*
+ * The notification arrives through an interrupt that stays enabled in system
+ * sleep, but nothing keeps the system awake afterwards. Allow enough time to
+ * read the connector state and, as a USB device, to be enumerated by the host.
+ */
+#define PMIC_GLINK_UCSI_WAKE_MS		2000
 
 #define PMIC_GLINK_MAX_PORTS		3
 
@@ -342,6 +350,7 @@ static void pmic_glink_ucsi_callback(const void *data, size_t len, void *priv)
 		pmic_glink_ucsi_write_ack(ucsi, data, len);
 		break;
 	case UC_UCSI_USBC_NOTIFY_IND:
+		pm_wakeup_dev_event(ucsi->dev, PMIC_GLINK_UCSI_WAKE_MS, true);
 		schedule_work(&ucsi->notify_work);
 		break;
 	}
@@ -418,6 +427,10 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
 
 	/* Make sure we destroy *after* pmic_glink unregister */
 	ret = devm_add_action_or_reset(dev, pmic_glink_ucsi_destroy, ucsi);
+	if (ret)
+		return ret;
+
+	ret = devm_device_init_wakeup(dev);
 	if (ret)
 		return ret;
 
