@@ -5778,6 +5778,7 @@ static int camss_probe(struct platform_device *pdev)
 	strscpy(camss->media_dev.model, "Qualcomm Camera Subsystem",
 		sizeof(camss->media_dev.model));
 	camss->media_dev.ops = &camss_media_ops;
+	mutex_init(&camss->stream_lock);
 	media_device_init(&camss->media_dev);
 
 	camss->v4l2_dev.mdev = &camss->media_dev;

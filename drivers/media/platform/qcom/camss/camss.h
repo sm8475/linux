@@ -136,6 +136,7 @@ struct camss {
 	void __iomem *csid_wrapper_base;
 	void __iomem *top_base;
 	atomic_t ref_count;
+	struct mutex stream_lock; /* start and stop of video nodes that share a source */
 	int genpd_num;
 	struct device *genpd;
 	struct device_link *genpd_link;

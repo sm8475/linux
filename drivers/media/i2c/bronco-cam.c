@@ -16,6 +16,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <media/mipi-csi2.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -69,6 +70,7 @@ struct cam_mode {
 	const struct reg_pair *crop_regs;
 	unsigned int num_crop_regs;
 	bool single_gain;
+	bool phase_data;	/* also sends that of the focus pixels, on channel 1 */
 };
 
 static u32 cam_default_vblank(const struct cam_mode *m)
@@ -234,6 +236,7 @@ static const struct cam_mode ov50a_modes[] = {
 		.width = 4096, .height = 3072, .hts = 4800, .vts = 4168,
 		.pixel_rate = 600000000,
 		TABLE(ov50a_4096x3072),
+		.phase_data = true,	/* 2048x768 */
 	}, {
 		.width = 4096, .height = 2304, .hts = 4800, .vts = 4168,
 		.pixel_rate = 600000000,
@@ -247,6 +250,7 @@ static const struct cam_mode ov50a_modes[] = {
 		.width = 1920, .height = 1080, .hts = 4800, .vts = 2084,
 		.vts_def = 4168, .pixel_rate = 600000000,
 		TABLE(ov50a_1920x1080),
+		.phase_data = true,	/* 1920x540 */
 	}, {
 		.width = 1920, .height = 1080, .hts = 2200, .vts = 2272,
 		.pixel_rate = 600000000,
@@ -793,6 +797,29 @@ static const struct v4l2_subdev_video_ops cam_video_ops = {
 	.s_stream = v4l2_subdev_s_stream_helper,
 };
 
+static int cam_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+			      struct v4l2_mbus_frame_desc *fd)
+{
+	struct cam *cam = to_cam(sd);
+	struct v4l2_subdev_state *state;
+	unsigned int i;
+
+	state = v4l2_subdev_lock_and_get_active_state(sd);
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = cam->mode->phase_data ? 2 : 1;
+	v4l2_subdev_unlock_state(state);
+
+	/* The picture and then the phase data, each on its own channel. */
+	for (i = 0; i < fd->num_entries; i++) {
+		fd->entry[i].stream = i;
+		fd->entry[i].pixelcode = cam->variant->code;
+		fd->entry[i].bus.csi2.vc = i;
+		fd->entry[i].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+	}
+
+	return 0;
+}
+
 static const struct v4l2_subdev_pad_ops cam_pad_ops = {
 	.enum_mbus_code = cam_enum_mbus_code,
 	.enum_frame_size = cam_enum_frame_size,
@@ -802,6 +829,7 @@ static const struct v4l2_subdev_pad_ops cam_pad_ops = {
 	.get_frame_interval = cam_get_frame_interval,
 	.set_frame_interval = cam_set_frame_interval,
 	.get_selection = cam_get_selection,
+	.get_frame_desc = cam_get_frame_desc,
 	.enable_streams = cam_enable_streams,
 	.disable_streams = cam_disable_streams,
 };

@@ -69,6 +69,7 @@ struct csid_phy_config {
 	u8 lane_cnt;
 	u32 lane_assign;
 	u32 en_vc;
+	u8 vc[MSM_CSID_MAX_SRC_STREAMS];
 	u8 need_vc_update;
 	bool is_cphy;
 };

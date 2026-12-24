@@ -749,6 +749,52 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
 }
 
 /*
+ * csid_get_virtual_channels - Ask the source which virtual channel each stream uses
+ * @csid: CSID device
+ *
+ * Source pad n + 1 carries stream n of the source. A source that does not
+ * describe its streams sends a single one on virtual channel 0.
+ *
+ * Return 0 on success or a negative error code otherwise
+ */
+static int csid_get_virtual_channels(struct csid_device *csid)
+{
+	struct v4l2_mbus_frame_desc desc = { };
+	struct media_pad *pad;
+	u32 described = 0;
+	unsigned int i;
+
+	memset(csid->phy.vc, 0, sizeof(csid->phy.vc));
+
+	pad = camss_find_sensor_pad(&csid->subdev.entity);
+	if (!pad)
+		return 0;
+
+	if (v4l2_subdev_call(media_entity_to_v4l2_subdev(pad->entity), pad,
+			     get_frame_desc, pad->index, &desc) ||
+	    desc.type != V4L2_MBUS_FRAME_DESC_TYPE_CSI2)
+		return 0;
+
+	for (i = 0; i < desc.num_entries; i++) {
+		const struct v4l2_mbus_frame_desc_entry *entry = &desc.entry[i];
+
+		if (entry->stream >= ARRAY_SIZE(csid->phy.vc))
+			continue;
+
+		csid->phy.vc[entry->stream] = entry->bus.csi2.vc;
+		described |= BIT(entry->stream);
+	}
+
+	if (csid->phy.en_vc & ~described) {
+		dev_err(csid->camss->dev, "source sends streams 0x%x, not 0x%x\n",
+			described, csid->phy.en_vc);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+/*
  * csid_set_stream - Enable/disable streaming on CSID module
  * @sd: CSID V4L2 subdevice
  * @enable: Requested streaming state
@@ -775,6 +821,10 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 		if (!csid->testgen.enabled &&
 		    !media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]))
 			return -ENOLINK;
+
+		ret = csid_get_virtual_channels(csid);
+		if (ret)
+			return ret;
 	}
 
 	if (csid->phy.need_vc_update || !enable) {

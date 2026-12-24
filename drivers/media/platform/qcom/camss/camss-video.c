@@ -249,14 +249,89 @@ static int video_prepare_streaming(struct vb2_queue *q)
 	return ret;
 }
 
+/*
+ * video_all_started - Check if all video nodes of a pipeline are started
+ * @video: One of the nodes, already part of the pipeline
+ */
+static bool video_all_started(struct camss_video *video)
+{
+	struct media_pipeline *pipe = video_device_pipeline(&video->vdev);
+	struct media_pipeline_pad_iter iter;
+	struct media_pad *pad;
+	int nodes = 0;
+
+	media_pipeline_for_each_pad(pipe, &iter, pad)
+		if (is_media_entity_v4l2_video_device(pad->entity))
+			nodes++;
+
+	return pipe->start_count == nodes;
+}
+
+/*
+ * video_is_shared - Check if a subdevice feeds more than one video node
+ * @entity: Media entity of the subdevice
+ */
+static bool video_is_shared(struct media_entity *entity)
+{
+	struct media_pad *pad;
+	unsigned int outputs = 0;
+
+	media_entity_for_each_pad(entity, pad)
+		if (pad->flags & MEDIA_PAD_FL_SOURCE && media_pad_remote_pad_first(pad))
+			outputs++;
+
+	return outputs > 1;
+}
+
+/*
+ * video_set_stream - Start or stop the subdevices in front of a video node
+ * @video: The video node
+ * @enable: Start or stop
+ * @count: Maximum number of subdevices, returns how many were handled
+ *
+ * The subdevices that also feed other video nodes start with the last node and
+ * stop with the first one, so that no stream arrives without a place to go.
+ */
+static int video_set_stream(struct camss_video *video, int enable, unsigned int *count)
+{
+	struct media_entity *entity = &video->vdev.entity;
+	bool all_started = video_all_started(video);
+	unsigned int max = *count;
+	struct media_pad *pad;
+	bool shared = false;
+	int ret;
+
+	for (*count = 0; *count < max; (*count)++) {
+		pad = &entity->pads[0];
+		if (!(pad->flags & MEDIA_PAD_FL_SINK))
+			break;
+
+		pad = media_pad_remote_pad_first(pad);
+		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+			break;
+
+		entity = pad->entity;
+		shared = shared || video_is_shared(entity);
+		if (shared && !all_started)
+			break;
+
+		ret = v4l2_subdev_call(media_entity_to_v4l2_subdev(entity), video,
+				       s_stream, enable);
+		if (ret < 0 && ret != -ENOIOCTLCMD)
+			return ret;
+	}
+
+	return 0;
+}
+
 static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
 	struct video_device *vdev = &video->vdev;
-	struct media_entity *entity;
-	struct media_pad *pad;
-	struct v4l2_subdev *subdev;
+	unsigned int started = UINT_MAX;
 	int ret;
+
+	mutex_lock(&video->camss->stream_lock);
 
 	ret = video_device_pipeline_alloc_start(vdev);
 	if (ret < 0) {
@@ -268,23 +343,13 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret < 0)
 		goto error;
 
-	entity = &vdev->entity;
-	while (1) {
-		pad = &entity->pads[0];
-		if (!(pad->flags & MEDIA_PAD_FL_SINK))
-			break;
-
-		pad = media_pad_remote_pad_first(pad);
-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
-			break;
-
-		entity = pad->entity;
-		subdev = media_entity_to_v4l2_subdev(entity);
-
-		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
-		if (ret < 0 && ret != -ENOIOCTLCMD)
-			goto error;
+	ret = video_set_stream(video, 1, &started);
+	if (ret < 0) {
+		video_set_stream(video, 0, &started);
+		goto error;
 	}
+
+	mutex_unlock(&video->camss->stream_lock);
 
 	return 0;
 
@@ -292,6 +357,7 @@ error:
 	video_device_pipeline_stop(vdev);
 
 flush_buffers:
+	mutex_unlock(&video->camss->stream_lock);
 	video->ops->flush_buffers(video, VB2_BUF_STATE_QUEUED);
 
 	return ret;
@@ -300,34 +366,17 @@ flush_buffers:
 static void video_stop_streaming(struct vb2_queue *q)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
-	struct video_device *vdev = &video->vdev;
-	struct media_entity *entity;
-	struct media_pad *pad;
-	struct v4l2_subdev *subdev;
+	unsigned int count = UINT_MAX;
 	int ret;
 
-	entity = &vdev->entity;
-	while (1) {
-		pad = &entity->pads[0];
-		if (!(pad->flags & MEDIA_PAD_FL_SINK))
-			break;
+	mutex_lock(&video->camss->stream_lock);
 
-		pad = media_pad_remote_pad_first(pad);
-		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
-			break;
+	ret = video_set_stream(video, 0, &count);
+	if (ret)
+		dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
 
-		entity = pad->entity;
-		subdev = media_entity_to_v4l2_subdev(entity);
-
-		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
-
-		if (ret) {
-			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
-			return;
-		}
-	}
-
-	video_device_pipeline_stop(vdev);
+	video_device_pipeline_stop(&video->vdev);
+	mutex_unlock(&video->camss->stream_lock);
 
 	video->ops->flush_buffers(video, VB2_BUF_STATE_ERROR);
 }
