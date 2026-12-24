@@ -79,4 +79,25 @@ config QCOM_QSEECOM_UEFISECAPP
 	  Select Y here to provide access to EFI variables on the aforementioned
 	  platforms.
 
+config QCOM_QSEECOM_COMPAT
+	tristate "/dev/qseecom for Android's vendor services"
+	depends on QCOM_QSEECOM
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on OF && DMABUF_HEAPS && QCOM_TZMEM
+	depends on RPMB || !RPMB
+	help
+	  Android's vendor services for keys, PINs and fingerprints use
+	  trusted applications in the secure world. This driver gives them
+	  /dev/qseecom with the ioctls of Qualcomm's vendor kernels, and the
+	  dma-buf heaps "qcom,qseecom" and "qcom,qseecom-ta" for the memory
+	  they share with the secure world.
+
+	  Only the trusted applications and listeners named in the module's
+	  parameters are allowed. By default there are none.
+
+	  If unsure, say N.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called qcom_qseecom_compat.
+
 endmenu
