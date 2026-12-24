@@ -291,7 +291,9 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 	 * ANDROID: Not exactly sure why we need this "none", but worried it
 	 * would break something if removed.
 	 */
-	if (!strlen(name) || strcmp(name, "none") == 0) {
+	if (!strlen(name) ||
+	    (IS_ENABLED(CONFIG_ANDROID_USB_CONFIGFS_UEVENT) &&
+	     strcmp(name, "none") == 0)) {
 		ret = unregister_gadget(gi);
 		if (ret)
 			goto err;
@@ -2059,6 +2061,7 @@ static struct config_group *gadgets_make(
 
 out_free_driver_name:
 	kfree(gi->composite.gadget_driver.driver.name);
+	goto err;
 out_free_driver_name_and_function:
 	kfree(gi->composite.gadget_driver.driver.name);
 	kfree(gi->composite.gadget_driver.function);

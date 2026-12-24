@@ -165,9 +165,16 @@ int android_device_create(struct android_uevent_opts *opts)
 	struct device *dev;
 
 	spin_lock_irqsave(&opts_lock, flags);
+	if (android_opts) {
+		spin_unlock_irqrestore(&opts_lock, flags);
+		return -EBUSY;
+	}
 	INIT_WORK(&opts->work, android_work);
 
 	opts->device_id = ida_alloc(&android_ida, GFP_ATOMIC);
+	/* Reserve the single instance before device_create() sleeps. */
+	if (opts->device_id >= 0)
+		android_opts = opts;
 	//Unlock prior to calling device_create() since it may sleep
 	spin_unlock_irqrestore(&opts_lock, flags);
 	if (opts->device_id < 0)
@@ -178,6 +185,8 @@ int android_device_create(struct android_uevent_opts *opts)
 
 	spin_lock_irqsave(&opts_lock, flags);
 	if (IS_ERR(dev)) {
+		if (android_opts == opts)
+			android_opts = NULL;
 		ida_free(&android_ida, opts->device_id);
 		opts->device_id = -1;
 		spin_unlock_irqrestore(&opts_lock, flags);
@@ -185,8 +194,6 @@ int android_device_create(struct android_uevent_opts *opts)
 	}
 	opts->dev = dev;
 	ida_init(&opts->function_ida);
-	if (!android_opts)
-		android_opts = opts;
 	spin_unlock_irqrestore(&opts_lock, flags);
 
 	return 0;
@@ -197,34 +204,36 @@ void android_device_destroy(struct android_uevent_opts *opts)
 {
 	unsigned long flags;
 	struct device *dev;
+	const struct class *class;
+	dev_t devt;
+	bool flush;
 
-	/*
-	 * This scheme is used to safely cleanup any remaining work. Once
-	 * opts->dev is set to NULL, any newly scheduled work will return
-	 * after getting the lock and checking for NULL. Any currently
-	 * running work finishes with the flush_work (the worker caches
-	 * opts->dev so it can continue), before we free the device.
-	 *
-	 * Ideally, this cleanup would be handled via reference counting, but
-	 * there are nuances around device destroy (or the fact that we are
-	 * currently statically allocating opts) which prevent this from
-	 * being implemented without a significant refactor.
-	 */
+	/* Null dev first so new work and function devices fail closed. */
 	spin_lock_irqsave(&opts_lock, flags);
 	dev = opts->dev;
 	opts->dev = NULL;
+	if (!dev) {
+		spin_unlock_irqrestore(&opts_lock, flags);
+		return;
+	}
+	class = dev->class;
+	devt = dev->devt;
+	flush = opts->work.func == android_work;
 	spin_unlock_irqrestore(&opts_lock, flags);
 
-	flush_work(&opts->work);
-
-	spin_lock_irqsave(&opts_lock, flags);
-	if (opts->device_id >= 0)
+	/* device_destroy, IDA teardown, and flush_work may sleep. */
+	if (flush)
+		flush_work(&opts->work);
+	if (opts->device_id >= 0) {
 		ida_free(&android_ida, opts->device_id);
-
-	android_opts = NULL;
-	ida_destroy(&opts->function_ida);
-	device_destroy(dev->class, dev->devt);
+		opts->device_id = -1;
+	}
+	spin_lock_irqsave(&opts_lock, flags);
+	if (android_opts == opts)
+		android_opts = NULL;
 	spin_unlock_irqrestore(&opts_lock, flags);
+	ida_destroy(&opts->function_ida);
+	device_destroy(class, devt);
 }
 EXPORT_SYMBOL_GPL(android_device_destroy);
 
@@ -235,7 +244,8 @@ static void __android_set_connected(struct android_uevent_opts *opts,
 
 	spin_lock_irqsave(&opts_lock, flags);
 	// Don't send the uevent if connected state is not changed
-	if (opts->connected != connected) {
+	if (opts->dev && opts->work.func == android_work &&
+	    opts->connected != connected) {
 		opts->connected = connected;
 		schedule_work(&opts->work);
 	}
@@ -249,7 +259,8 @@ static void __android_set_configured(struct android_uevent_opts *opts,
 
 	spin_lock_irqsave(&opts_lock, flags);
 	// Don't send the uevent if configure state is not changed
-	if (opts->configured != configured) {
+	if (opts->dev && opts->work.func == android_work &&
+	    opts->configured != configured) {
 		opts->configured = configured;
 		schedule_work(&opts->work);
 	}
@@ -284,7 +295,7 @@ struct device *android_create_function_device(char *name, void *drvdata,
 	       const struct attribute_group **groups)
 {
 	struct android_uevent_opts *opts;
-	struct device *dev;
+	struct device *dev, *parent;
 	unsigned long flags;
 	int id;
 
@@ -294,16 +305,20 @@ struct device *android_create_function_device(char *name, void *drvdata,
 		spin_unlock_irqrestore(&opts_lock, flags);
 		return ERR_PTR(-ENODEV);
 	}
+	parent = opts->dev;
+	get_device(parent);
 
 	id = ida_alloc(&opts->function_ida, GFP_ATOMIC);
+	spin_unlock_irqrestore(&opts_lock, flags);
 	if (id < 0) {
-		spin_unlock_irqrestore(&opts_lock, flags);
+		put_device(parent);
 		return ERR_PTR(id);
 	}
-	// device_create_with_groups can sleep, so we must unlock first
-	spin_unlock_irqrestore(&opts_lock, flags);
-	dev = device_create_with_groups(&android_usb_class, opts->dev,
+
+	/* The parent reference keeps teardown from freeing it during create. */
+	dev = device_create_with_groups(&android_usb_class, parent,
 	       MKDEV(0, id), drvdata, groups, name);
+	put_device(parent);
 	return dev;
 }
 EXPORT_SYMBOL_GPL(android_create_function_device);
@@ -312,17 +327,18 @@ void android_remove_function_device(struct device *dev)
 {
 	struct android_uevent_opts *opts;
 	unsigned long flags;
+	dev_t devt = dev->devt;
 
-	device_destroy(&android_usb_class, dev->devt);
+	device_destroy(&android_usb_class, devt);
 
 	spin_lock_irqsave(&opts_lock, flags);
 	opts = android_opts;
-	if (IS_ERR_OR_NULL(opts)) {
+	if (IS_ERR_OR_NULL(opts) || IS_ERR_OR_NULL(opts->dev)) {
 		spin_unlock_irqrestore(&opts_lock, flags);
 		return;
 	}
 
-	ida_free(&opts->function_ida, MINOR(dev->devt));
+	ida_free(&opts->function_ida, MINOR(devt));
 	spin_unlock_irqrestore(&opts_lock, flags);
 }
 EXPORT_SYMBOL_GPL(android_remove_function_device);
