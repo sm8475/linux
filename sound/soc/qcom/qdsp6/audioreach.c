@@ -1663,6 +1663,10 @@ static int sp_vi_q24_to_int_frac(s32 val, int *frac)
 #define SP_VI_R0_MIN_Q24	(1 << 22)		/* 0.25 ohm */
 #define SP_VI_R0_MAX_Q24	(64 << 24)		/* 64 ohms */
 
+/* Used until the speakers are calibrated */
+#define SP_VI_R0_SAFE_Q24	(2 << 24)		/* 2 ohms */
+#define SP_VI_T0_SAFE_Q6	(40 * 64)
+
 #define SP_VI_T0_MIN_Q6		(-30 * 64)
 #define SP_VI_T0_MAX_Q6		(80 * 64)
 
@@ -1678,6 +1682,22 @@ void audioreach_get_sp_vi_r0t0(long *vals, unsigned int count)
 		vals[2 * i + 1] = sp_vi_r0t0_cfg.t0_cali_q6[i];
 	}
 }
+
+/*
+ * True when the DSP can protect @num speakers: it runs in normal mode with a
+ * measured R0/T0 for each of them. The safe defaults do not count, tuning may
+ * ignore the high temperatures they lead to.
+ */
+bool audioreach_sp_calibrated(unsigned int num)
+{
+	if (READ_ONCE(sp_operation_mode) != PARAM_ID_SP_VI_OP_MODE_NORMAL)
+		return false;
+
+	guard(mutex)(&sp_vi_r0t0_cfg_lock);
+
+	return num && sp_vi_r0t0_cfg.num_ch >= num;
+}
+EXPORT_SYMBOL_GPL(audioreach_sp_calibrated);
 
 int audioreach_sp_register_speaker_map(struct thermal_zone_device * const *tzs,
 				       unsigned int num)
@@ -1942,7 +1962,8 @@ static int audioreach_register_events(struct q6apm_graph *graph,
 
 	payload = p;
 	payload->module_instance_id = module->instance_id;
-	payload->event_id = EVENT_ID_VI_PER_SPKR_CALIBRATION;
+	payload->event_id = module->module_id == MODULE_ID_SPEAKER_PROTECTION_V4_VI ?
+			    EVENT_ID_VI_CALIBRATION : EVENT_ID_VI_PER_SPKR_CALIBRATION;
 	payload->is_register = 1;
 
 	rc = audioreach_graph_send_cmd_sync(graph, pkt, 0);
@@ -2076,8 +2097,18 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
 		scoped_guard(mutex, &sp_vi_r0t0_cfg_lock)
 			snapshot = sp_vi_r0t0_cfg;
 
-		if (!snapshot.num_ch)
-			return 0;
+		/*
+		 * Not calibrated yet: assume a cold resistance far below any
+		 * real speaker, so the DSP overestimates the coil temperature
+		 * and turns the level down too early instead of too late.
+		 */
+		if (!snapshot.num_ch) {
+			snapshot.num_ch = num_speakers;
+			for (i = 0; i < num_speakers; i++) {
+				snapshot.r0_cali_q24[i] = SP_VI_R0_SAFE_Q24;
+				snapshot.t0_cali_q6[i] = SP_VI_T0_SAFE_Q6;
+			}
+		}
 
 		if (snapshot.num_ch != num_speakers) {
 			dev_err(graph->dev,
@@ -2236,6 +2267,13 @@ static int audioreach_speaker_protection_send_static_cfg(struct q6apm_graph *gra
 	if (!module->data || !module->data->size)
 		return 0;
 
+	/*
+	 * The tuning never changes, and the DSP takes it only until the graph
+	 * has run. A stream that recovers from an underrun prepares it again.
+	 */
+	if (graph->ar_graph->sp_tuning_sent)
+		return 0;
+
 	size = le32_to_cpu(module->data->size);
 	word = (const u32 *)module->data->data;
 	num_words = size / sizeof(u32);
@@ -2292,10 +2330,23 @@ static bool audioreach_sg_contains_sp_vi(const struct audioreach_sub_graph *sg)
 
 	list_for_each_entry(c, &sg->container_list, node)
 		list_for_each_entry(m, &c->modules_list, node)
-			if (m->module_id == MODULE_ID_SPEAKER_PROTECTION_VI)
+			if (audioreach_is_sp_vi(m->module_id))
 				return true;
 
 	return false;
+}
+
+static u32 audioreach_sp_vi_rate(const struct audioreach_module *module)
+{
+	const struct audioreach_container *c;
+	const struct audioreach_module *m;
+
+	list_for_each_entry(c, &module->container->sub_graph->container_list, node)
+		list_for_each_entry(m, &c->modules_list, node)
+			if (m->module_id == MODULE_ID_SPEAKER_PROTECTION_V4_VI)
+				return 48000;
+
+	return 8000;
 }
 
 int audioreach_set_media_format(struct q6apm_graph *graph,
@@ -2305,13 +2356,16 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
 	struct audioreach_module_config sp_vi_cfg;
 	int rc;
 
-	/* The VI module and its codec DMA source always run at 8 kHz, S32_LE */
-	if (module->module_id == MODULE_ID_SPEAKER_PROTECTION_VI ||
+	/*
+	 * The VI module and its codec DMA source have a fixed format: S32_LE,
+	 * at 8 kHz, or at 48 kHz for the v4 modules.
+	 */
+	if (audioreach_is_sp_vi(module->module_id) ||
 	    (module->module_id == MODULE_ID_CODEC_DMA_SOURCE &&
 	     audioreach_sg_contains_sp_vi(module->container ?
 					  module->container->sub_graph : NULL))) {
 		sp_vi_cfg = *cfg;
-		sp_vi_cfg.sample_rate = 8000;
+		sp_vi_cfg.sample_rate = audioreach_sp_vi_rate(module);
 		sp_vi_cfg.bit_width = 32;
 		sp_vi_cfg.bits_per_sample = 32;
 		cfg = &sp_vi_cfg;
@@ -2335,6 +2389,11 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
 		break;
 	case  MODULE_ID_SMECNS_V2:
 		rc = audioreach_set_module_config(graph, module, cfg);
+		break;
+	case MODULE_ID_MSIIR:
+	case MODULE_ID_IIR_MBDRC:
+		/* Both pass the sound through unless the topology sets them up */
+		rc = module->data ? audioreach_set_module_config(graph, module, cfg) : 0;
 		break;
 	case MODULE_ID_I2S_SOURCE:
 	case MODULE_ID_I2S_SINK:
@@ -2362,6 +2421,7 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
 	case MODULE_ID_GAPLESS:
 		rc = audioreach_gapless_set_media_format(graph, module, cfg);
 		break;
+	case MODULE_ID_SPEAKER_PROTECTION_V4:
 	case MODULE_ID_SPEAKER_PROTECTION:
 		/* Seed the module with its static config before any runtime params */
 		rc = audioreach_speaker_protection_static_cfg(graph, module);
@@ -2370,6 +2430,7 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
 		if (!rc)
 			rc = audioreach_module_enable(graph, module, true);
 		break;
+	case MODULE_ID_SPEAKER_PROTECTION_V4_VI:
 	case MODULE_ID_SPEAKER_PROTECTION_VI: {
 		bool vi_armed = false;
 

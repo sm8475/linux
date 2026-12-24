@@ -6,6 +6,7 @@
 #include <linux/bitops.h>
 #include <linux/cleanup.h>
 #include <linux/device.h>
+#include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/hwmon.h>
 #include <linux/init.h>
@@ -20,6 +21,7 @@
 #include <linux/soundwire/sdw.h>
 #include <linux/soundwire/sdw_registers.h>
 #include <linux/soundwire/sdw_type.h>
+#include <linux/thermal.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/soc-dapm.h>
@@ -263,6 +265,7 @@
 #define WSA883X_DRE_PROG_DELAY_MASK	GENMASK(7, 4)
 #define WSA883X_DRE_CTL_1               (WSA883X_DIG_CTRL_BASE + 0x006D)
 #define WSA883X_DRE_GAIN_EN_MASK	BIT(0)
+#define WSA883X_DRE_GAIN_MASK		GENMASK(5, 1)
 #define WSA883X_DRE_GAIN_FROM_CSR	1
 #define WSA883X_DRE_IDLE_DET_CTL        (WSA883X_DIG_CTRL_BASE + 0x006E)
 #define WSA883X_CLSH_CTL_0              (WSA883X_DIG_CTRL_BASE + 0x0070)
@@ -480,6 +483,7 @@ struct wsa883x_priv {
 	bool port_prepared[WSA883X_MAX_SWR_PORTS];
 	bool port_enable[WSA883X_MAX_SWR_PORTS];
 	int active_ports;
+	bool comp_active;
 	int dev_mode;
 	int comp_offset;
 	bool hw_init;
@@ -490,6 +494,13 @@ struct wsa883x_priv {
 	struct mutex sp_lock;
 	unsigned int temperature;
 	bool pa_on;
+	/* Protects the amplifier gain and the fields below */
+	struct mutex gain_lock;
+	unsigned int pa_volume;		/* requested "PA Volume" */
+	unsigned int pa_volume_now;	/* setting in the amplifier */
+	bool pa_ramp;			/* playing with the fixed gain */
+	struct work_struct gain_work;
+	struct snd_soc_component *component;
 };
 
 enum {
@@ -1002,6 +1013,8 @@ static const struct regmap_config wsa883x_regmap_config = {
 
 static const struct reg_sequence reg_init[] = {
 	{WSA883X_PA_FSM_BYP, 0x00},
+	/* Current sense gain the speaker protection is tuned for */
+	{WSA883X_ISENSE2, 0x40},
 	{WSA883X_ADC_6, 0x02},
 	{WSA883X_CDC_SPK_DSM_A2_0, 0x0A},
 	{WSA883X_CDC_SPK_DSM_A2_1, 0x08},
@@ -1027,7 +1040,7 @@ static const struct reg_sequence reg_init[] = {
 	{WSA883X_VBAT_SNS, 0x20},
 	{WSA883X_DRE_CTL_0, 0x92},
 	{WSA883X_DRE_IDLE_DET_CTL, 0x0F},
-	{WSA883X_CURRENT_LIMIT, 0xC4},
+	{WSA883X_CURRENT_LIMIT, 0x84},
 	{WSA883X_VAGC_TIME, 0x0F},
 	{WSA883X_VAGC_ATTN_LVL_1_2, 0x00},
 	{WSA883X_VAGC_ATTN_LVL_3, 0x01},
@@ -1170,6 +1183,78 @@ static int wsa_dev_mode_put(struct snd_kcontrol *kcontrol,
 	return 1;
 }
 
+/*
+ * Settings below this one use gain codes the vendor never uses. They sound the
+ * same, but crossing into or out of them while playing pops.
+ */
+#define WSA883X_PA_VOLUME_MIN	15
+
+#define WSA883X_PA_VOLUME_MAX	31
+
+static void wsa883x_write_pa_volume(struct snd_soc_component *component,
+				    unsigned int volume)
+{
+	struct wsa883x_priv *wsa883x = snd_soc_component_get_drvdata(component);
+
+	snd_soc_component_write_field(component, WSA883X_DRE_CTL_1,
+				      WSA883X_DRE_GAIN_MASK,
+				      WSA883X_PA_VOLUME_MAX - volume);
+	wsa883x->pa_volume_now = volume;
+}
+
+/* Large gain changes while the amplifier is on pop: go in steps of 1.5 dB */
+static void wsa883x_ramp_pa_volume(struct snd_soc_component *component,
+				   unsigned int volume)
+{
+	struct wsa883x_priv *wsa883x = snd_soc_component_get_drvdata(component);
+	unsigned int now;
+
+	lockdep_assert_held(&wsa883x->gain_lock);
+
+	while ((now = wsa883x->pa_volume_now) != volume) {
+		wsa883x_write_pa_volume(component, now < volume ? now + 1 : now - 1);
+		usleep_range(1000, 1100);
+	}
+}
+
+static int wsa883x_pa_volume_get(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct wsa883x_priv *wsa883x = snd_soc_component_get_drvdata(component);
+
+	guard(mutex)(&wsa883x->gain_lock);
+	ucontrol->value.integer.value[0] = wsa883x->pa_volume;
+
+	return 0;
+}
+
+static int wsa883x_pa_volume_put(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct wsa883x_priv *wsa883x = snd_soc_component_get_drvdata(component);
+	struct soc_mixer_control *mc = (struct soc_mixer_control *)kcontrol->private_value;
+	long volume = ucontrol->value.integer.value[0];
+
+	if (volume < 0 || volume > mc->max ||
+	    (mc->platform_max && volume > mc->platform_max))
+		return -EINVAL;
+
+	volume = max(volume, WSA883X_PA_VOLUME_MIN);
+
+	guard(mutex)(&wsa883x->gain_lock);
+	if (volume == wsa883x->pa_volume)
+		return 0;
+
+	wsa883x->pa_volume = volume;
+	/* Otherwise it is applied after the amplifier is on */
+	if (wsa883x->pa_ramp)
+		wsa883x_ramp_pa_volume(component, volume);
+
+	return 1;
+}
+
 static const SNDRV_CTL_TLVD_DECLARE_DB_RANGE(pa_gain,
 	0, 14, TLV_DB_SCALE_ITEM(-300, 0, 0),
 	15, 29, TLV_DB_SCALE_ITEM(-300, 150, 0),
@@ -1241,6 +1326,7 @@ static int wsa883x_codec_probe(struct snd_soc_component *comp)
 {
 	struct wsa883x_priv *wsa883x = snd_soc_component_get_drvdata(comp);
 
+	wsa883x->component = comp;
 	snd_soc_component_init_regmap(comp, wsa883x->regmap);
 
 	return 0;
@@ -1319,8 +1405,9 @@ static const struct snd_soc_dapm_widget wsa883x_dapm_widgets[] = {
 };
 
 static const struct snd_kcontrol_new wsa883x_snd_controls[] = {
-	SOC_SINGLE_RANGE_TLV("PA Volume", WSA883X_DRE_CTL_1, 1,
-			     0x0, 0x1f, 1, pa_gain),
+	SOC_SINGLE_RANGE_EXT_TLV("PA Volume", WSA883X_DRE_CTL_1, 1,
+				 0x0, 0x1f, 1, wsa883x_pa_volume_get,
+				 wsa883x_pa_volume_put, pa_gain),
 	SOC_ENUM_EXT("WSA MODE", wsa_dev_mode_enum,
 		     wsa_dev_mode_get, wsa_dev_mode_put),
 	SOC_SINGLE_EXT("COMP Offset", SND_SOC_NOPM, 0, 4, 0,
@@ -1392,6 +1479,7 @@ static int wsa883x_hw_params(struct snd_pcm_substream *substream,
 		wsa883x->active_ports++;
 	}
 
+	wsa883x->comp_active = wsa883x->port_enable[WSA883X_PORT_COMP];
 	wsa883x->sconfig.frame_rate = params_rate(params);
 
 	return sdw_stream_add_slave(wsa883x->slave, &wsa883x->sconfig,
@@ -1425,24 +1513,73 @@ static int wsa883x_set_sdw_stream(struct snd_soc_dai *dai,
 	return 0;
 }
 
+/* In the background: the stream must not wait for the ramp when it starts */
+static void wsa883x_gain_work(struct work_struct *work)
+{
+	struct wsa883x_priv *wsa883x = container_of(work, struct wsa883x_priv, gain_work);
+	struct snd_soc_component *component = wsa883x->component;
+
+	/* Let the amplifier start */
+	usleep_range(3000, 3100);
+
+	guard(mutex)(&wsa883x->gain_lock);
+
+	/*
+	 * With the compander the gain follows the signal: take it from the
+	 * compander's port once the PA is up, not from "PA Volume".
+	 */
+	if (wsa883x->comp_active) {
+		snd_soc_component_write_field(component, WSA883X_DRE_CTL_1,
+					      WSA883X_DRE_GAIN_EN_MASK, 0);
+		return;
+	}
+
+	wsa883x->pa_ramp = true;
+	wsa883x_ramp_pa_volume(component, wsa883x->pa_volume);
+}
+
 static int wsa883x_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
 {
 	struct snd_soc_component *component = dai->component;
+	struct wsa883x_priv *wsa883x = snd_soc_component_get_drvdata(component);
+
+	cancel_work_sync(&wsa883x->gain_work);
+
+	guard(mutex)(&wsa883x->gain_lock);
 
 	if (mute) {
-		snd_soc_component_write_field(component, WSA883X_DRE_CTL_1,
-					      WSA883X_DRE_GAIN_EN_MASK, 0);
+		/* Switch off at the lowest gain, and only then release the gain */
+		if (wsa883x->pa_ramp)
+			wsa883x_ramp_pa_volume(component, WSA883X_PA_VOLUME_MIN);
+		wsa883x->pa_ramp = false;
 		snd_soc_component_write_field(component, WSA883X_PA_FSM_CTL,
 					      WSA883X_GLOBAL_PA_EN_MASK, 0);
-
+		snd_soc_component_write_field(component, WSA883X_DRE_CTL_1,
+					      WSA883X_DRE_GAIN_EN_MASK, 0);
 	} else {
+		/*
+		 * Without a data port the PA would amplify the DC offset of an
+		 * idle line, which is heard as a pop. This happens when the
+		 * stream was set up before "DAC Switch" was turned on.
+		 */
+		if (!wsa883x->active_ports) {
+			dev_warn_ratelimited(component->dev,
+					     "no data port, amplifier stays off\n");
+			return 0;
+		}
+
+		if (wsa883x->pa_ramp)
+			return 0;
+
+		/* Start at the lowest gain, a higher one pops */
+		wsa883x_write_pa_volume(component, WSA883X_PA_VOLUME_MIN);
 		snd_soc_component_write_field(component, WSA883X_DRE_CTL_1,
 					      WSA883X_DRE_GAIN_EN_MASK,
 					      WSA883X_DRE_GAIN_FROM_CSR);
 		snd_soc_component_write_field(component, WSA883X_PA_FSM_CTL,
 					      WSA883X_GLOBAL_PA_EN_MASK,
 					      WSA883X_GLOBAL_PA_ENABLE);
-
+		schedule_work(&wsa883x->gain_work);
 	}
 
 	return 0;
@@ -1497,7 +1634,7 @@ static int wsa883x_get_temp(struct wsa883x_priv *wsa883x, long *temp)
 	unsigned int dmeas_msb = 0, dmeas_lsb = 0;
 	int d1, d2, dmeas;
 	unsigned int mask;
-	int ret;
+	int i, ret;
 	long val;
 
 	guard(mutex)(&wsa883x->sp_lock);
@@ -1505,8 +1642,10 @@ static int wsa883x_get_temp(struct wsa883x_priv *wsa883x, long *temp)
 	if (wsa883x->pa_on) {
 		/*
 		 * Reading temperature is possible only when Power Amplifier is
-		 * off. Report last cached data.
+		 * off. Report last cached data if we have one, -EAGAIN otherwise.
 		 */
+		if (!wsa883x->temperature)
+			return -EAGAIN;
 		*temp = wsa883x->temperature * 1000;
 		return 0;
 	}
@@ -1531,16 +1670,24 @@ static int wsa883x_get_temp(struct wsa883x_priv *wsa883x, long *temp)
 	 */
 	regmap_update_bits(wsa883x->regmap, WSA883X_PA_FSM_BYP, mask, mask);
 
-	regmap_update_bits(wsa883x->regmap, WSA883X_TADC_VALUE_CTL,
-			   WSA883X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK,
-			   FIELD_PREP(WSA883X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK, 0x0));
+	/*
+	 * The first conversion takes over 1 ms. Until then the latch holds an
+	 * old value, 0 or one that is over 10 degC off. Use the second reading.
+	 */
+	for (i = 0; i < 2; i++) {
+		usleep_range(2000, 2100);
 
-	regmap_read(wsa883x->regmap, WSA883X_TEMP_MSB, &dmeas_msb);
-	regmap_read(wsa883x->regmap, WSA883X_TEMP_LSB, &dmeas_lsb);
+		regmap_update_bits(wsa883x->regmap, WSA883X_TADC_VALUE_CTL,
+				   WSA883X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK,
+				   FIELD_PREP(WSA883X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK, 0x0));
 
-	regmap_update_bits(wsa883x->regmap, WSA883X_TADC_VALUE_CTL,
-			   WSA883X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK,
-			   FIELD_PREP(WSA883X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK, 0x1));
+		regmap_read(wsa883x->regmap, WSA883X_TEMP_MSB, &dmeas_msb);
+		regmap_read(wsa883x->regmap, WSA883X_TEMP_LSB, &dmeas_lsb);
+
+		regmap_update_bits(wsa883x->regmap, WSA883X_TADC_VALUE_CTL,
+				   WSA883X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK,
+				   FIELD_PREP(WSA883X_TADC_VALUE_CTL_TEMP_VALUE_RD_EN_MASK, 0x1));
+	}
 
 	regmap_read(wsa883x->regmap, WSA883X_OTP_REG_1, &d1_msb);
 	regmap_read(wsa883x->regmap, WSA883X_OTP_REG_2, &d1_lsb);
@@ -1624,6 +1771,34 @@ static const struct hwmon_chip_info wsa883x_hwmon_chip_info = {
 	.info	= wsa883x_hwmon_info,
 };
 
+static int wsa883x_tz_get_temp(struct thermal_zone_device *tz, int *temp_mdeg)
+{
+	struct wsa883x_priv *wsa883x = thermal_zone_device_priv(tz);
+	long mdeg;
+	int ret;
+
+	/* The trims and the ADC read as zero until the codec is initialised */
+	if (!wsa883x->hw_init) {
+		*temp_mdeg = THERMAL_TEMP_INVALID;
+		return 0;
+	}
+
+	/* -EAGAIN and out-of-range values would make the core poll the zone */
+	ret = wsa883x_get_temp(wsa883x, &mdeg);
+	*temp_mdeg = ret ? THERMAL_TEMP_INVALID : (int)mdeg;
+
+	return 0;
+}
+
+static const struct thermal_zone_device_ops wsa883x_tz_ops = {
+	.get_temp = wsa883x_tz_get_temp,
+};
+
+static void wsa883x_tz_unregister(void *data)
+{
+	thermal_zone_device_unregister(data);
+}
+
 static void wsa883x_reset_assert(void *data)
 {
 	struct wsa883x_priv *wsa883x = data;
@@ -1693,6 +1868,12 @@ static int wsa883x_probe(struct sdw_slave *pdev,
 	wsa883x->sconfig.direction = SDW_DATA_DIR_RX;
 	wsa883x->sconfig.type = SDW_STREAM_PDM;
 	mutex_init(&wsa883x->sp_lock);
+	mutex_init(&wsa883x->gain_lock);
+	wsa883x->pa_volume = WSA883X_PA_VOLUME_MIN;
+	wsa883x->pa_volume_now = WSA883X_PA_VOLUME_MIN;
+	ret = devm_work_autocancel(dev, &wsa883x->gain_work, wsa883x_gain_work);
+	if (ret)
+		return ret;
 
 	/*
 	 * Port map index starts with 0, however the data port for this codec
@@ -1740,6 +1921,29 @@ static int wsa883x_probe(struct sdw_slave *pdev,
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		goto err;
+
+	if (IS_REACHABLE(CONFIG_THERMAL)) {
+		static const struct thermal_zone_params tzp = {
+			.no_hwmon = true,
+		};
+		char tz_name[THERMAL_NAME_LENGTH];
+		struct thermal_zone_device *tz;
+
+		/* dev_name() is too long for a zone name */
+		scnprintf(tz_name, sizeof(tz_name), "wsa-%d-%u",
+			  pdev->bus->id, pdev->id.unique_id);
+		tz = thermal_tripless_zone_device_register(tz_name, wsa883x,
+							   &wsa883x_tz_ops, &tzp);
+		if (IS_ERR(tz)) {
+			dev_warn(dev, "thermal zone '%s' registration failed (%ld)\n",
+				 tz_name, PTR_ERR(tz));
+		} else {
+			ret = devm_add_action_or_reset(dev, wsa883x_tz_unregister, tz);
+			if (ret)
+				goto err;
+			thermal_zone_device_enable(tz);
+		}
+	}
 
 	ret = devm_snd_soc_register_component(dev,
 					      &wsa883x_component_drv,

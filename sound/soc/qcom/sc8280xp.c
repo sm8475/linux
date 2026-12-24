@@ -12,6 +12,8 @@
 #include <linux/soundwire/sdw.h>
 #include <sound/jack.h>
 #include <linux/input-event-codes.h>
+#include <linux/thermal.h>
+#include "qdsp6/audioreach.h"
 #include "qdsp6/q6afe.h"
 #include "qdsp6/q6apm.h"
 #include "qdsp6/q6prm.h"
@@ -222,6 +224,117 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+/* Hand the amplifiers' thermal zones over, in VI channel order */
+static void sc8280xp_register_sp_speakers(struct snd_soc_pcm_runtime *rtd)
+{
+	struct thermal_zone_device *tzs[MAX_SP_VI_SPEAKERS];
+	struct snd_soc_dai *codec_dai;
+	unsigned int num = 0;
+	int i;
+
+	for_each_rtd_codec_dais(rtd, i, codec_dai) {
+		struct thermal_zone_device *tz;
+		struct sdw_slave *slave;
+		char tz_name[THERMAL_NAME_LENGTH];
+
+		if (strcmp(codec_dai->name, "VI"))
+			continue;
+		if (num >= ARRAY_SIZE(tzs))
+			break;
+
+		slave = dev_to_sdw_dev(codec_dai->component->dev);
+		scnprintf(tz_name, sizeof(tz_name), "wsa-%d-%u",
+			  slave->bus->id, slave->id.unique_id);
+		tz = thermal_zone_get_zone_by_name(tz_name);
+		if (IS_ERR(tz)) {
+			dev_warn(rtd->dev, "no thermal zone '%s' (%ld)\n",
+				 tz_name, PTR_ERR(tz));
+			tz = NULL;
+		}
+		tzs[num++] = tz;
+	}
+
+	audioreach_sp_register_speaker_map(tzs, num);
+}
+
+static bool sc8280xp_link_has_vi_codec(struct snd_soc_dai_link *link)
+{
+	int i;
+
+	for (i = 0; i < link->num_codecs; i++) {
+		const char *name = link->codecs[i].dai_name;
+
+		if (name && !strcmp(name, "VI"))
+			return true;
+	}
+
+	return false;
+}
+
+/* Highest settings without speaker protection: -3 dB digital, 0 dB amplifier */
+#define SC8280XP_WSA_DIGITAL_SAFE	81
+#define SC8280XP_WSA_PA_SAFE		17
+/* Highest amplifier setting tested with speaker protection: 18 dB */
+#define SC8280XP_WSA_PA_PROTECTED	29
+/* The vendor's digital level, 0 dB, only with speaker protection */
+#define SC8280XP_WSA_DIGITAL_PROTECTED	84
+
+static void sc8280xp_limit_speakers(struct snd_soc_card *card, bool protected)
+{
+	int digital_max = protected ? SC8280XP_WSA_DIGITAL_PROTECTED : SC8280XP_WSA_DIGITAL_SAFE;
+	int pa_max = protected ? SC8280XP_WSA_PA_PROTECTED : SC8280XP_WSA_PA_SAFE;
+
+	snd_soc_limit_volume(card, "WSA_RX0 Digital Volume", digital_max);
+	snd_soc_limit_volume(card, "WSA_RX1 Digital Volume", digital_max);
+	snd_soc_limit_volume(card, "SpkrLeft PA Volume", pa_max);
+	snd_soc_limit_volume(card, "SpkrRight PA Volume", pa_max);
+}
+
+static bool sc8280xp_control_on(struct snd_soc_card *card, const char *name)
+{
+	struct snd_kcontrol *kctl = snd_soc_card_get_kcontrol(card, name);
+
+	if (!kctl)
+		return false;
+
+	struct snd_ctl_elem_value *val __free(kfree) = kzalloc_obj(*val);
+	if (!val || kctl->get(kctl, val) < 0)
+		return false;
+
+	return val->value.integer.value[0];
+}
+
+/*
+ * The DSP protects the speakers only if the topology has the protection
+ * modules, both coils were measured, and voltage and current of both
+ * speakers reach it.
+ */
+static bool sc8280xp_speakers_protected(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_card *card = rtd->card;
+	struct snd_soc_dai *dai;
+	int i;
+
+	if (!sc8280xp_link_has_vi_codec(rtd->dai_link) ||
+	    !snd_soc_card_get_kcontrol(card, "Speaker Protection R0T0") ||
+	    !audioreach_sp_calibrated(2) ||
+	    !sc8280xp_control_on(card, "SpkrLeft VISENSE Switch") ||
+	    !sc8280xp_control_on(card, "SpkrRight VISENSE Switch"))
+		return false;
+
+	for_each_rtd_codec_dais(rtd, i, dai) {
+		unsigned int tx_num = 0, tx_slot = 0, rx_num = 0, rx_slot = 0;
+
+		if (snd_soc_dai_get_channel_map(dai, &tx_num, &tx_slot,
+						&rx_num, &rx_slot))
+			continue;
+		if (tx_num == 2)
+			return true;
+	}
+
+	return false;
+}
+
 static int sc8280xp_snd_init(struct snd_soc_pcm_runtime *rtd)
 {
 	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
@@ -242,16 +355,14 @@ static int sc8280xp_snd_init(struct snd_soc_pcm_runtime *rtd)
 
 	switch (cpu_dai->id) {
 	case WSA_CODEC_DMA_RX_0:
+		sc8280xp_register_sp_speakers(rtd);
+		fallthrough;
 	case WSA_CODEC_DMA_RX_1:
 		/*
-		 * Set limit of -3 dB on Digital Volume and 0 dB on PA Volume
-		 * to reduce the risk of speaker damage until we have active
-		 * speaker protection in place.
+		 * With protection modules each prepare sets the limit again,
+		 * depending on whether they can work for that stream.
 		 */
-		snd_soc_limit_volume(card, "WSA_RX0 Digital Volume", 81);
-		snd_soc_limit_volume(card, "WSA_RX1 Digital Volume", 81);
-		snd_soc_limit_volume(card, "SpkrLeft PA Volume", 17);
-		snd_soc_limit_volume(card, "SpkrRight PA Volume", 17);
+		sc8280xp_limit_speakers(card, sc8280xp_link_has_vi_codec(rtd->dai_link));
 		break;
 	case DISPLAY_PORT_RX_0:
 		/* DISPLAY_PORT dai ids are not contiguous */
@@ -314,6 +425,28 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 		break;
 	}
 
+
+	return 0;
+}
+
+/* The VI DAIs of the v4 speaker protection run at 48 kHz, S32_LE */
+static int sc8280xp_wsa_vi_params_fixup(struct snd_soc_pcm_runtime *rtd,
+					struct snd_pcm_hw_params *params,
+					int stream)
+{
+	struct snd_interval *rate = hw_param_interval(params,
+					SNDRV_PCM_HW_PARAM_RATE);
+	struct snd_interval *channels = hw_param_interval(params,
+					SNDRV_PCM_HW_PARAM_CHANNELS);
+	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+
+	if (stream != SNDRV_PCM_STREAM_CAPTURE)
+		return 0;
+
+	rate->min = rate->max = 48000;
+	channels->min = channels->max = 2;
+	snd_mask_none(fmt);
+	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S32_LE);
 
 	return 0;
 }
@@ -475,6 +608,17 @@ static int sc8280xp_snd_prepare(struct snd_pcm_substream *substream)
 			return ret;
 	}
 
+	/* This also lowers a setting above the limit, before the amplifier is on */
+	if (cpu_dai->id == WSA_CODEC_DMA_RX_0 &&
+	    sc8280xp_link_has_vi_codec(rtd->dai_link)) {
+		bool protected = sc8280xp_speakers_protected(rtd);
+
+		if (!protected)
+			dev_warn_ratelimited(rtd->card->dev,
+					     "speakers not protected, volume stays low\n");
+		sc8280xp_limit_speakers(rtd->card, protected);
+	}
+
 	return qcom_snd_sdw_prepare(substream, &data->stream_prepared[cpu_dai->id]);
 }
 
@@ -484,6 +628,11 @@ static int sc8280xp_snd_hw_free(struct snd_pcm_substream *substream)
 	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 
+	/* Let the next stream choose its level again */
+	if (cpu_dai->id == WSA_CODEC_DMA_RX_0 &&
+	    sc8280xp_link_has_vi_codec(rtd->dai_link))
+		sc8280xp_limit_speakers(rtd->card, true);
+
 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
 }
 
@@ -492,6 +641,9 @@ static void sc8280xp_snd_exit(struct snd_soc_pcm_runtime *rtd)
 	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	const struct sc8280xp_dai_data *dai_data;
+
+	if (cpu_dai->id == WSA_CODEC_DMA_RX_0)
+		audioreach_sp_register_speaker_map(NULL, 0);
 
 	dai_data = sc8280xp_get_dai_data(data->priv, cpu_dai->id);
 	if (dai_data && dai_data->jack_setup == SC8280XP_JACK_SETUP_CODEC) {
@@ -519,6 +671,12 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
 			link->exit = sc8280xp_snd_exit;
 			link->be_hw_params_fixup = sc8280xp_be_hw_params_fixup;
 			link->ops = &sc8280xp_be_ops;
+		}
+
+		/* The device tree adds the VI DAIs where they are used */
+		if (link->id == WSA_CODEC_DMA_RX_0 && sc8280xp_link_has_vi_codec(link)) {
+			link->multi_direction_codecs = 1;
+			link->multi_direction_params_fixup = sc8280xp_wsa_vi_params_fixup;
 		}
 	}
 }
@@ -718,6 +876,16 @@ static const struct qcom_snd_soc_common sm8475_priv_data = {
 	.wcd_jack = true,
 };
 
+/*
+ * Microphones and speakers of the Motorola ThinkPhone. As sm8475, and with the
+ * same topology directory, but without a headset jack: it is not supported yet.
+ */
+static const struct qcom_snd_soc_common bronco_priv_data = {
+	.driver_name = "sm8475",
+	.dapm_widgets = sc8280xp_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
+};
+
 static const struct qcom_snd_soc_common sm8550_priv_data = {
 	.driver_name = "sm8550",
 	.dapm_widgets = sc8280xp_dapm_widgets,
@@ -754,6 +922,7 @@ static const struct qcom_snd_soc_common sm8750_priv_data = {
 static const struct of_device_id snd_sc8280xp_dt_match[] = {
 	{ .compatible = "arduino,monza-sndcard", .data = &monza_priv_data },
 	{ .compatible = "ayaneo,pocket-s2-sndcard", .data = &ayaneo_ps2_priv_data },
+	{ .compatible = "motorola,bronco-sndcard", .data = &bronco_priv_data },
 	{ .compatible = "qcom,eliza-sndcard", .data = &eliza_priv_data },
 	{ .compatible = "qcom,hawi-sndcard", .data = &hawi_priv_data },
 	{ .compatible = "qcom,kaanapali-sndcard", .data = &kaanapali_priv_data },

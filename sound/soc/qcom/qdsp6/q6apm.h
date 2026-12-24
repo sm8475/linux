@@ -88,6 +88,8 @@ struct audioreach_graph {
 	uint32_t id;
 	int state;
 	int start_count;
+	/* The DSP has the tuning of the speaker protection modules */
+	bool sp_tuning_sent;
 	/* Cached Graph data */
 	void *graph;
 	struct kref refcount;

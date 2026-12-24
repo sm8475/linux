@@ -472,6 +472,8 @@ int q6apm_graph_media_format_pcm(struct q6apm_graph *graph, struct audioreach_mo
 		}
 	}
 
+	graph->ar_graph->sp_tuning_sent = true;
+
 	return 0;
 
 }
@@ -588,6 +590,35 @@ static void q6apm_vi_calibration_event(struct device *dev,
 	audioreach_vi_calibration_event(dev, cali, num_ch);
 }
 
+/* The v4 modules report one state for all speakers, spread it */
+static void q6apm_vi_calibration_event_v4(struct device *dev,
+					  const struct apm_module_event *event,
+					  int payload_size)
+{
+	DEFINE_RAW_FLEX(struct event_id_vi_per_spkr_calibration, cali, cali_param,
+			MAX_SP_VI_SPEAKERS);
+	const struct event_id_vi_calibration *v4;
+	u32 i, num_ch;
+
+	if (payload_size < 0 || payload_size < (int)(sizeof(*event) + sizeof(*v4))) {
+		dev_err(dev, "VI calibration event truncated (%d bytes)\n",
+			payload_size);
+		return;
+	}
+
+	v4 = (const struct event_id_vi_calibration *)(event + 1);
+	num_ch = (payload_size - sizeof(*event) - sizeof(*v4)) / sizeof(v4->r0_cali_q24[0]);
+	num_ch = min3(v4->num_ch, num_ch, (u32)MAX_SP_VI_SPEAKERS);
+
+	cali->num_ch = num_ch;
+	for (i = 0; i < num_ch; i++) {
+		cali->cali_param[i].state = v4->state;
+		cali->cali_param[i].r0_cali_q24 = v4->r0_cali_q24[i];
+	}
+
+	audioreach_vi_calibration_event(dev, cali, num_ch);
+}
+
 static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 {
 	struct data_cmd_rsp_rd_sh_mem_ep_data_buffer_done_v2 *rd_done;
@@ -610,6 +641,9 @@ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 		case EVENT_ID_SH_MEM_PULL_PUSH_MODE_WATERMARK:
 			client_event = APM_CLIENT_EVENT_WATERMARK_EVENT;
 			graph->cb(client_event, hdr->token, data->payload, graph->priv);
+			break;
+		case EVENT_ID_VI_CALIBRATION:
+			q6apm_vi_calibration_event_v4(dev, event, data->payload_size);
 			break;
 		case EVENT_ID_VI_PER_SPKR_CALIBRATION:
 			q6apm_vi_calibration_event(dev, event, data->payload_size);
@@ -820,7 +854,8 @@ EXPORT_SYMBOL_GPL(q6apm_graph_open);
 
 static void q6apm_graph_abort_vi_calibration(struct q6apm_graph *graph)
 {
-	if (q6apm_find_module_by_mid(graph, MODULE_ID_SPEAKER_PROTECTION_VI))
+	if (q6apm_find_module_by_mid(graph, MODULE_ID_SPEAKER_PROTECTION_VI) ||
+	    q6apm_find_module_by_mid(graph, MODULE_ID_SPEAKER_PROTECTION_V4_VI))
 		audioreach_vi_calibration_abort(graph->dev);
 }
 

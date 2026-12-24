@@ -14,6 +14,8 @@ struct thermal_zone_device;
 #define MODULE_ID_WR_SHARED_MEM_EP	0x07001000
 #define MODULE_ID_RD_SHARED_MEM_EP	0x07001001
 #define MODULE_ID_GAIN			0x07001002
+#define MODULE_ID_MSIIR			0x07001014
+#define MODULE_ID_IIR_MBDRC		0x07001017
 #define MODULE_ID_PCM_CNV		0x07001003
 #define MODULE_ID_PCM_ENC		0x07001004
 #define MODULE_ID_PCM_DEC		0x07001005
@@ -34,6 +36,9 @@ struct thermal_zone_device;
 #define MODULE_ID_MP3_DECODE		0x0700103B
 #define MODULE_ID_GAPLESS		0x0700104D
 #define MODULE_ID_DISPLAY_PORT_SINK	0x07001069
+/* The generation before v5, found in the SM8450 family */
+#define MODULE_ID_SPEAKER_PROTECTION_V4	0x0700109D
+#define MODULE_ID_SPEAKER_PROTECTION_V4_VI	0x0700109E
 #define MODULE_ID_SPEAKER_PROTECTION	0x070010E2
 #define MODULE_ID_SPEAKER_PROTECTION_VI	0x070010E3
 #define MODULE_ID_OPUS_DEC		0x07001174
@@ -742,6 +747,15 @@ struct param_id_sp_th_vi_r0t0_cfg {
 	struct vi_r0t0_cfg r0t0_cfg[];
 } __packed;
 
+/* VI calibration event of the v4 modules, one state for all speakers */
+#define EVENT_ID_VI_CALIBRATION		0x0800119f
+
+struct event_id_vi_calibration {
+	uint32_t num_ch;
+	uint32_t state;
+	int32_t r0_cali_q24[];
+} __packed;
+
 /* VI per-speaker calibration event, raised every frame in calibration mode */
 #define EVENT_ID_VI_PER_SPKR_CALIBRATION	0x08001511
 
@@ -1136,7 +1150,14 @@ int audioreach_gain_set_vol_ctrl(struct q6apm *apm,
 int audioreach_send_u32_param(struct q6apm_graph *graph,
 			      const struct audioreach_module *module,
 			      uint32_t param_id, uint32_t param_val);
+static inline bool audioreach_is_sp_vi(u32 module_id)
+{
+	return module_id == MODULE_ID_SPEAKER_PROTECTION_VI ||
+	       module_id == MODULE_ID_SPEAKER_PROTECTION_V4_VI;
+}
+
 u32 audioreach_get_sp_operation_mode(void);
+bool audioreach_sp_calibrated(unsigned int num);
 int audioreach_trigger_sp_calibration(void);
 void audioreach_get_sp_vi_r0t0(long *vals, unsigned int count);
 int audioreach_set_sp_vi_r0t0(struct device *dev, const long *vals, unsigned int count);

@@ -1482,6 +1482,16 @@ static int audioreach_get_sp_op_mode(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+/*
+ * The topology core only binds controls that have both handlers. This one is
+ * read-only: audioreach_control_load() takes the write handler away again.
+ */
+static int audioreach_put_sp_op_mode(struct snd_kcontrol *kcontrol,
+				     struct snd_ctl_elem_value *ucontrol)
+{
+	return -EPERM;
+}
+
 /* One R0/T0 pair per speaker, written as a whole set */
 #define AR_SP_R0T0_CTL_COUNT	(MAX_SP_VI_SPEAKERS * 2)
 
@@ -1756,7 +1766,7 @@ static const struct snd_soc_tplg_kcontrol_ops audioreach_io_ops[] = {
 	{SND_SOC_AR_TPLG_VOL_CTL, audioreach_get_vol_ctrl_audio_mixer,
 		audioreach_put_vol_ctrl_audio_mixer, snd_soc_info_volsw},
 	{SND_SOC_AR_TPLG_SP_OP_MODE_CTL, audioreach_get_sp_op_mode,
-		NULL, snd_soc_info_enum_double},
+		audioreach_put_sp_op_mode, snd_soc_info_enum_double},
 	{SND_SOC_AR_TPLG_SP_R0T0_CTL, audioreach_get_sp_r0t0,
 		audioreach_put_sp_r0t0, audioreach_info_sp_r0t0},
 };

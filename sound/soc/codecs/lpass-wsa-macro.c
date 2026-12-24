@@ -1625,6 +1625,18 @@ static int wsa_macro_config_compander(struct snd_soc_component *component,
 					(comp * WSA_MACRO_RX_PATH_OFFSET);
 
 	if (SND_SOC_DAPM_EVENT_ON(event)) {
+		/* The vendor's 21 dB mode, in half dB. The reset values are for 18 dB. */
+		if (wsa->codec_version >= LPASS_CODEC_VERSION_2_5) {
+			u16 offset = comp * wsa->reg_layout->compander1_reg_offset;
+
+			snd_soc_component_write(component,
+						CDC_2_5_WSA_COMPANDER0_CTL14 + offset, 42);
+			snd_soc_component_write(component,
+						CDC_2_5_WSA_COMPANDER0_CTL15 + offset, 42);
+			snd_soc_component_write(component,
+						CDC_2_5_WSA_COMPANDER0_CTL17 + offset, 42);
+		}
+
 		/* Enable Compander Clock */
 		snd_soc_component_update_bits(component, comp_ctl0_reg,
 					      CDC_WSA_COMPANDER_CLK_EN_MASK,
@@ -2588,6 +2600,12 @@ static int wsa_macro_component_probe(struct snd_soc_component *comp)
 				CDC_WSA_RX_PATH_SPKR_RATE_FS_2P4_3P072);
 
 	wsa_macro_set_spkr_mode(comp, WSA_MACRO_SPKR_MODE_1);
+
+	/* The vendor driver sets this bit on all voltage/current sense paths */
+	snd_soc_component_update_bits(comp, CDC_WSA_TX0_SPKR_PROT_PATH_CFG0, BIT(0), BIT(0));
+	snd_soc_component_update_bits(comp, CDC_WSA_TX1_SPKR_PROT_PATH_CFG0, BIT(0), BIT(0));
+	snd_soc_component_update_bits(comp, CDC_WSA_TX2_SPKR_PROT_PATH_CFG0, BIT(0), BIT(0));
+	snd_soc_component_update_bits(comp, CDC_WSA_TX3_SPKR_PROT_PATH_CFG0, BIT(0), BIT(0));
 
 	switch (wsa->codec_version) {
 	case LPASS_CODEC_VERSION_1_0:
