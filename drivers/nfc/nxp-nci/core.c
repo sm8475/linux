@@ -190,11 +190,13 @@ void nxp_nci_remove(struct nci_dev *ndev)
 
 	if (info->phy_ops->set_mode)
 		info->phy_ops->set_mode(info->phy_id, NXP_NCI_MODE_COLD);
-
-	nci_unregister_device(ndev);
-	nci_free_device(ndev);
+	info->mode = NXP_NCI_MODE_COLD;
 
 	mutex_unlock(&info->info_lock);
+
+	/* Closes a device that is still up, and nxp_nci_close() takes info_lock. */
+	nci_unregister_device(ndev);
+	nci_free_device(ndev);
 }
 EXPORT_SYMBOL(nxp_nci_remove);
 
