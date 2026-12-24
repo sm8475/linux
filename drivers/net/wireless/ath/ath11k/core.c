@@ -928,6 +928,10 @@ static const struct ath11k_hw_params ath11k_hw_params[] = {
 	},
 };
 
+static bool ath11k_wow_sleep;
+module_param_named(wow_sleep, ath11k_wow_sleep, bool, 0644);
+MODULE_PARM_DESC(wow_sleep, "Keep the connection during system sleep");
+
 static const struct dmi_system_id ath11k_pm_quirk_table[] = {
 	{
 		.driver_data = (void *)ATH11K_PM_WOW,
@@ -1197,6 +1201,10 @@ static int ath11k_core_suspend_wow(struct ath11k_base *ab)
 	ret = ath11k_hif_suspend(ab);
 	if (ret) {
 		ath11k_warn(ab, "failed to suspend hif: %d\n", ret);
+		ath11k_hif_ce_irq_enable(ab);
+		ath11k_hif_irq_enable(ab);
+		ath11k_dp_rx_pktlog_start(ab);
+		ath11k_wow_wakeup(ab);
 		return ret;
 	}
 
@@ -2347,6 +2355,7 @@ static int ath11k_core_reconfigure_on_crash(struct ath11k_base *ab)
 	ab->free_vdev_map = (1LL << (ab->num_radios * TARGET_NUM_VDEVS(ab))) - 1;
 
 	clear_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+	ath11k_wow_set_asleep(ab, false);
 
 	ret = ath11k_core_qmi_firmware_ready(ab);
 	if (ret)
@@ -2469,6 +2478,8 @@ static void ath11k_core_post_reconfigure_recovery(struct ath11k_base *ab)
 	struct ath11k_pdev *pdev;
 	int i;
 
+	ab->num_recovering = 0;
+
 	for (i = 0; i < ab->num_radios; i++) {
 		pdev = &ab->pdevs[i];
 		ar = pdev->ar;
@@ -2479,6 +2490,7 @@ static void ath11k_core_post_reconfigure_recovery(struct ath11k_base *ab)
 
 		switch (ar->state) {
 		case ATH11K_STATE_ON:
+			ab->num_recovering++;
 			ar->state = ATH11K_STATE_RESTARTING;
 			ath11k_core_halt(ar);
 			ieee80211_restart_hw(ar->hw);
@@ -2489,6 +2501,7 @@ static void ath11k_core_post_reconfigure_recovery(struct ath11k_base *ab)
 				    i);
 			break;
 		case ATH11K_STATE_RESTARTING:
+			ab->num_recovering++;
 			break;
 		case ATH11K_STATE_RESTARTED:
 			ar->state = ATH11K_STATE_WEDGED;
@@ -2508,6 +2521,16 @@ static void ath11k_core_post_reconfigure_recovery(struct ath11k_base *ab)
 	complete(&ab->driver_recovery);
 }
 
+void ath11k_core_reset_done(struct ath11k_base *ab)
+{
+	atomic_dec(&ab->reset_count);
+	complete(&ab->reset_complete);
+	ab->is_reset = false;
+	atomic_set(&ab->fail_cont_count, 0);
+	pm_relax(ab->dev);
+	ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset success\n");
+}
+
 static void ath11k_core_restart(struct work_struct *work)
 {
 	struct ath11k_base *ab = container_of(work, struct ath11k_base, restart_work);
@@ -2524,6 +2547,11 @@ static void ath11k_core_restart(struct work_struct *work)
 
 	if (!ab->is_reset)
 		ath11k_core_post_reconfigure_recovery(ab);
+	else if (!ab->num_recovering)
+		/* No interface was up, so mac80211 has nothing to restart and
+		 * will not report the end of the recovery.
+		 */
+		ath11k_core_reset_done(ab);
 
 	complete(&ab->restart_completed);
 }
@@ -2544,8 +2572,10 @@ static void ath11k_core_reset(struct work_struct *work)
 	 */
 	fail_cont_count = atomic_read(&ab->fail_cont_count);
 
-	if (fail_cont_count >= ATH11K_RESET_MAX_FAIL_COUNT_FINAL)
+	if (fail_cont_count >= ATH11K_RESET_MAX_FAIL_COUNT_FINAL) {
+		pm_relax(ab->dev);
 		return;
+	}
 
 	if (fail_cont_count >= ATH11K_RESET_MAX_FAIL_COUNT_FIRST &&
 	    time_before(jiffies, ab->reset_fail_timeout))
@@ -2590,8 +2620,9 @@ static void ath11k_core_reset(struct work_struct *work)
 
 	ath11k_dbg(ab, ATH11K_DBG_BOOT, "waiting recovery start...\n");
 
-	time_left = wait_for_completion_timeout(&ab->recovery_start,
-						ATH11K_RECOVER_START_TIMEOUT_HZ);
+	if (ab->num_recovering)
+		time_left = wait_for_completion_timeout(&ab->recovery_start,
+							ATH11K_RECOVER_START_TIMEOUT_HZ);
 
 	ath11k_hif_power_down(ab, false);
 	ath11k_hif_power_up(ab);
@@ -2651,8 +2682,9 @@ static int ath11k_core_pm_notify(struct notifier_block *nb,
 
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
-		ab->actual_pm_policy = ab->pm_policy;
+		ab->actual_pm_policy = ath11k_wow_sleep ? ATH11K_PM_WOW : ab->pm_policy;
 		break;
+	case PM_POST_SUSPEND:
 	case PM_HIBERNATION_PREPARE:
 		ab->actual_pm_policy = ATH11K_PM_DEFAULT;
 		break;
@@ -2770,6 +2802,7 @@ struct ath11k_base *ath11k_core_alloc(struct device *dev, size_t priv_size,
 	init_waitqueue_head(&ab->peer_mapping_wq);
 	init_waitqueue_head(&ab->wmi_ab.tx_credits_wq);
 	init_waitqueue_head(&ab->qmi.cold_boot_waitq);
+	mutex_init(&ab->wow_mutex);
 	INIT_WORK(&ab->restart_work, ath11k_core_restart);
 	INIT_WORK(&ab->update_11d_work, ath11k_update_11d);
 	INIT_WORK(&ab->reset_work, ath11k_core_reset);

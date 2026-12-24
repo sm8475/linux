@@ -26,7 +26,25 @@ static const struct wiphy_wowlan_support ath11k_wowlan_support = {
 	.max_pkt_offset = WOW_MAX_PKT_OFFSET,
 };
 
-int ath11k_wow_enable(struct ath11k_base *ab)
+/* The firmware crashes if it gets a normal command while it sleeps. */
+void ath11k_wow_set_asleep(struct ath11k_base *ab, bool asleep)
+{
+	mutex_lock(&ab->wow_mutex);
+	ab->wow_asleep = asleep;
+	mutex_unlock(&ab->wow_mutex);
+}
+
+static void ath11k_wow_awake(struct ath11k_base *ab)
+{
+	struct ath11k *ar = ath11k_ab_to_ar(ab, 0);
+
+	ath11k_wow_set_asleep(ab, false);
+
+	/* send the channel lists that had to wait */
+	queue_work(ab->workqueue, &ar->channel_update_work);
+}
+
+static int __ath11k_wow_enable(struct ath11k_base *ab)
 {
 	struct ath11k *ar = ath11k_ab_to_ar(ab, 0);
 	int i, ret;
@@ -51,7 +69,7 @@ int ath11k_wow_enable(struct ath11k_base *ab)
 
 		if (test_bit(ATH11K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags))
 			/* success, suspend complete received */
-			return 0;
+			goto ready;
 
 		ath11k_warn(ab, "htc suspend not complete, retrying (try %d)\n",
 			    i);
@@ -60,10 +78,34 @@ int ath11k_wow_enable(struct ath11k_base *ab)
 
 	ath11k_warn(ab, "htc suspend not complete, failing after %d tries\n", i);
 
+	/* The firmware is busy. Let the system try to sleep again later, but
+	 * do not keep it awake forever.
+	 */
+	if (ab->wow_nacks++ < ATH11K_WOW_MAX_NACKS)
+		return -EAGAIN;
+
+	ab->wow_nacks = 0;
 	return -ETIMEDOUT;
+
+ready:
+	ab->wow_nacks = 0;
+	return 0;
 }
 
-int ath11k_wow_wakeup(struct ath11k_base *ab)
+int ath11k_wow_enable(struct ath11k_base *ab)
+{
+	int ret;
+
+	ath11k_wow_set_asleep(ab, true);
+
+	ret = __ath11k_wow_enable(ab);
+	if (ret)
+		ath11k_wow_awake(ab);
+
+	return ret;
+}
+
+static int __ath11k_wow_wakeup(struct ath11k_base *ab)
 {
 	struct ath11k *ar = ath11k_ab_to_ar(ab, 0);
 	int ret;
@@ -91,6 +133,15 @@ int ath11k_wow_wakeup(struct ath11k_base *ab)
 	}
 
 	return 0;
+}
+
+int ath11k_wow_wakeup(struct ath11k_base *ab)
+{
+	int ret = __ath11k_wow_wakeup(ab);
+
+	ath11k_wow_awake(ab);
+
+	return ret;
 }
 
 static int ath11k_wow_vif_cleanup(struct ath11k_vif *arvif)
@@ -376,6 +427,9 @@ static int ath11k_vif_wow_set_wakeups(struct ath11k_vif *arvif,
 
 		if (wowlan->magic_pkt)
 			__set_bit(WOW_MAGIC_PKT_RECVD_EVENT, &wow_mask);
+
+		if (wowlan->gtk_rekey_failure)
+			__set_bit(WOW_GTK_ERR_EVENT, &wow_mask);
 
 		if (wowlan->nd_config) {
 			struct wmi_pno_scan_req *pno;
@@ -730,6 +784,10 @@ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 	}
 
 	ret = ath11k_wow_enable(ar->ab);
+	if (ret == -EAGAIN) {
+		ath11k_dp_rx_pktlog_start(ar->ab);
+		goto undo;
+	}
 	if (ret) {
 		ath11k_warn(ar->ab, "failed to start wow: %d\n", ret);
 		goto cleanup;
@@ -752,13 +810,23 @@ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 	ret = ath11k_hif_suspend(ar->ab);
 	if (ret) {
 		ath11k_warn(ar->ab, "failed to suspend hif: %d\n", ret);
-		goto wakeup;
+
+		/* The firmware answers the wakeup below with an interrupt */
+		ath11k_hif_ce_irq_enable(ar->ab);
+		ath11k_hif_irq_enable(ar->ab);
+		ath11k_dp_rx_pktlog_start(ar->ab);
+
+		/* A busy link is no reason to disconnect: stay awake, and let
+		 * the system try again later.
+		 */
+		if (!ath11k_wow_wakeup(ar->ab) && ret == -EBUSY) {
+			ret = -EAGAIN;
+			goto undo;
+		}
+		goto cleanup;
 	}
 
 	goto exit;
-
-wakeup:
-	ath11k_wow_wakeup(ar->ab);
 
 cleanup:
 	ath11k_wow_cleanup(ar);
@@ -766,6 +834,15 @@ cleanup:
 exit:
 	mutex_unlock(&ar->conf_mutex);
 	return ret ? 1 : 0;
+
+undo:
+	ath11k_wow_set_keepalive(ar, WMI_STA_KEEPALIVE_METHOD_NULL_FRAME,
+				 WMI_STA_KEEPALIVE_INTERVAL_DISABLE);
+	ath11k_wow_clear_hw_filter(ar);
+	ath11k_wow_protocol_offload(ar, false);
+	ath11k_wow_cleanup(ar);
+	mutex_unlock(&ar->conf_mutex);
+	return ret;
 }
 
 void ath11k_wow_op_set_wakeup(struct ieee80211_hw *hw, bool enabled)

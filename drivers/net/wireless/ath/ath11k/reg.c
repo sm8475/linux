@@ -839,7 +839,18 @@ void ath11k_regd_update_chan_list_work(struct work_struct *work)
 				   "reg hw scan wait left time %d\n", left);
 		}
 
+		/* ath11k_wow_wakeup() starts this work again */
+		mutex_lock(&ar->ab->wow_mutex);
+		if (ar->ab->wow_asleep) {
+			spin_lock_bh(&ar->data_lock);
+			list_splice_init(&local_update_list, &ar->channel_update_queue);
+			spin_unlock_bh(&ar->data_lock);
+			mutex_unlock(&ar->ab->wow_mutex);
+			return;
+		}
+
 		ath11k_wmi_send_scan_chan_list_cmd(ar, params);
+		mutex_unlock(&ar->ab->wow_mutex);
 		list_del(&params->list);
 		kfree(params);
 	}

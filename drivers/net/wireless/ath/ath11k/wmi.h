@@ -5911,6 +5911,10 @@ enum wmi_wow_wakeup_event {
 	WOW_EVENT_MAX,
 };
 
+/* The firmware may use the bus in sleep, for example to fetch its code */
+#define WMI_WOW_FLAG_DRV_PCIE_L1SS_SLEEP	BIT(4)
+#define WMI_WOW_FLAG_SYSTEM_SUSPEND		BIT(5)
+
 enum wmi_wow_interface_cfg {
 	WOW_IFACE_PAUSE_ENABLED,
 	WOW_IFACE_PAUSE_DISABLED

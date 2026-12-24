@@ -21,6 +21,7 @@ struct rfc1042_hdr {
 	__be16 snap_type;
 } __packed;
 
+#define ATH11K_WOW_MAX_NACKS 5
 #define ATH11K_WOW_RETRY_NUM		3
 #define ATH11K_WOW_RETRY_WAIT_MS	200
 #define ATH11K_WOW_PATTERNS		22
@@ -34,6 +35,7 @@ int ath11k_wow_op_resume(struct ieee80211_hw *hw);
 void ath11k_wow_op_set_wakeup(struct ieee80211_hw *hw, bool enabled);
 int ath11k_wow_enable(struct ath11k_base *ab);
 int ath11k_wow_wakeup(struct ath11k_base *ab);
+void ath11k_wow_set_asleep(struct ath11k_base *ab, bool asleep);
 
 #else
 
@@ -50,6 +52,10 @@ static inline int ath11k_wow_enable(struct ath11k_base *ab)
 static inline int ath11k_wow_wakeup(struct ath11k_base *ab)
 {
 	return 0;
+}
+
+static inline void ath11k_wow_set_asleep(struct ath11k_base *ab, bool asleep)
+{
 }
 
 #endif /* CONFIG_PM */

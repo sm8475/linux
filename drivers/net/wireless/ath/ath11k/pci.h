@@ -53,8 +53,12 @@
 #define WLAON_QFPROM_PWR_CTRL_REG		0x01f8031c
 #define QFPROM_PWR_CTRL_VDD4BLOW_MASK		0x4
 
+/* time for the network stack to take the packet that woke the host */
+#define ATH11K_PCI_WAKE_HOLD_MS	500
+
 enum ath11k_pci_flags {
 	ATH11K_PCI_ASPM_RESTORE,
+	ATH11K_PCI_WAKE_ARMED,
 };
 
 struct ath11k_pci {
@@ -73,6 +77,8 @@ struct ath11k_pci {
 	/* enum ath11k_pci_flags */
 	unsigned long flags;
 	u16 link_ctl;
+	/* interrupt the firmware wakes the host with, 0 if unused */
+	int wake_irq;
 	u64 dma_mask;
 };
 

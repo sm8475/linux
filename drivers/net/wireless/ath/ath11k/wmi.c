@@ -312,6 +312,12 @@ int ath11k_wmi_cmd_send(struct ath11k_pdev_wmi *wmi, struct sk_buff *skb,
 
 	might_sleep();
 
+	if (READ_ONCE(ab->wow_asleep) && cmd_id != WMI_WOW_ENABLE_CMDID &&
+	    cmd_id != WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID) {
+		ath11k_warn(ab, "firmware sleeps, wmi command %d refused\n", cmd_id);
+		return -EBUSY;
+	}
+
 	if (ab->hw_params.credit_flow) {
 		wait_event_timeout(wmi_ab->tx_credits_wq, ({
 			ret = ath11k_wmi_cmd_send_nowait(wmi, skb, cmd_id);
@@ -9415,6 +9421,12 @@ int ath11k_wmi_wow_enable(struct ath11k *ar)
 
 	cmd->enable = 1;
 	cmd->pause_iface_config = WOW_IFACE_PAUSE_ENABLED;
+	/* The firmware keeps part of its code in host memory and would wake
+	 * the host to fetch it if it could not use the bus.
+	 */
+	if (ar->ab->wow_link_on)
+		cmd->flags = WMI_WOW_FLAG_DRV_PCIE_L1SS_SLEEP |
+			     WMI_WOW_FLAG_SYSTEM_SUSPEND;
 	ath11k_dbg(ar->ab, ATH11K_DBG_WMI, "tlv wow enable\n");
 
 	ret = ath11k_wmi_cmd_send(ar->wmi, skb, WMI_WOW_ENABLE_CMDID);

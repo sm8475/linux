@@ -6613,7 +6613,7 @@ static void ath11k_mac_wait_reconfigure(struct ath11k_base *ab)
 	recovery_start_count = atomic_inc_return(&ab->recovery_start_count);
 	ath11k_dbg(ab, ATH11K_DBG_MAC, "recovery start count %d\n", recovery_start_count);
 
-	if (recovery_start_count == ab->num_radios) {
+	if (recovery_start_count == ab->num_recovering) {
 		complete(&ab->recovery_start);
 		ath11k_dbg(ab, ATH11K_DBG_MAC, "recovery started success\n");
 	}
@@ -9287,13 +9287,8 @@ ath11k_mac_op_reconfig_complete(struct ieee80211_hw *hw,
 			/* When there are multiple radios in an SOC,
 			 * the recovery has to be done for each radio
 			 */
-			if (recovery_count == ab->num_radios) {
-				atomic_dec(&ab->reset_count);
-				complete(&ab->reset_complete);
-				ab->is_reset = false;
-				atomic_set(&ab->fail_cont_count, 0);
-				ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset success\n");
-			}
+			if (recovery_count == ab->num_recovering)
+				ath11k_core_reset_done(ab);
 		}
 		if (ar->ab->hw_params.support_fw_mac_sequence) {
 			list_for_each_entry(arvif, &ar->arvifs, list) {

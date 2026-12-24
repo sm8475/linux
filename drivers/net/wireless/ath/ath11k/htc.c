@@ -388,6 +388,8 @@ void ath11k_htc_rx_completion_handler(struct ath11k_base *ab,
 			ath11k_htc_suspend_complete(ab, true);
 			break;
 		case ATH11K_HTC_MSG_NACK_SUSPEND:
+			ath11k_dbg(ab, ATH11K_DBG_BOOT, "suspend refused, reason %u\n",
+				   upper_16_bits(msg->msg_svc_id));
 			ath11k_htc_suspend_complete(ab, false);
 			break;
 		case ATH11K_HTC_MSG_WAKEUP_FROM_SUSPEND_ID:

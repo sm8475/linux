@@ -856,6 +856,12 @@ void mhi_pm_st_worker(struct work_struct *work)
 	}
 }
 
+bool mhi_is_suspended(struct mhi_controller *mhi_cntrl)
+{
+	return MHI_PM_IN_SUSPEND_STATE(READ_ONCE(mhi_cntrl->pm_state));
+}
+EXPORT_SYMBOL_GPL(mhi_is_suspended);
+
 int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 {
 	struct mhi_chan *itr, *tmp;

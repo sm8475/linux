@@ -283,8 +283,11 @@ static void ath11k_mhi_op_status_cb(struct mhi_controller *mhi_cntrl,
 		}
 
 		spin_lock_bh(&ab->base_lock);
-		if (!(test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags)))
+		if (!(test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags))) {
+			/* System sleep would power off the device halfway */
+			pm_wakeup_dev_event(ab->dev, ATH11K_RECOVERY_WAKE_MS, true);
 			queue_work(ab->workqueue_aux, &ab->reset_work);
+		}
 		spin_unlock_bh(&ab->base_lock);
 
 		break;
@@ -377,6 +380,16 @@ int ath11k_mhi_register(struct ath11k_pci *ab_pci)
 		mhi_ctrl->iova_start = 0;
 		mhi_ctrl->iova_stop = ab_pci->dma_mask;
 	}
+
+	/* Keep the chip out of M3, the MHI sleep state, on the Motorola
+	 * ThinkPhone: the vendor's driver never uses it with this firmware.
+	 * The bootloader of the phone replaces the compatible of our device
+	 * tree with "moto,bronco" from Motorola's overlay.
+	 */
+	ab->wow_link_on = (of_machine_is_compatible("motorola,bronco") ||
+			   of_machine_is_compatible("moto,bronco")) &&
+			  test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags);
+	mhi_ctrl->no_m3 = ab->wow_link_on;
 
 	mhi_ctrl->rddm_size = RDDM_DUMP_SIZE;
 	mhi_ctrl->sbl_size = SZ_512K;

@@ -69,6 +69,8 @@ extern bool ath11k_ftm_mode;
 #define ATH11K_RESET_MAX_FAIL_COUNT_FINAL 5
 #define ATH11K_RESET_FAIL_TIMEOUT_HZ (20 * HZ)
 #define ATH11K_RECONFIGURE_TIMEOUT_HZ (10 * HZ)
+/* longest time that a firmware recovery keeps the system awake */
+#define ATH11K_RECOVERY_WAKE_MS		60000
 #define ATH11K_RECOVER_START_TIMEOUT_HZ (20 * HZ)
 
 enum ath11k_supported_bw {
@@ -1024,6 +1026,8 @@ struct ath11k_base {
 	atomic_t reset_count;
 	atomic_t recovery_count;
 	atomic_t recovery_start_count;
+	/* radios that were running and have to be restarted after a reset */
+	int num_recovering;
 	bool is_reset;
 	struct completion reset_complete;
 	struct completion reconfigure_complete;
@@ -1090,6 +1094,16 @@ struct ath11k_base {
 
 	enum ath11k_pm_policy pm_policy;
 	enum ath11k_pm_policy actual_pm_policy;
+	/* the bus stays usable for the firmware in WoW sleep */
+	bool wow_link_on;
+	/* The firmware sleeps, or is about to, and only takes the WoW commands.
+	 * Changed with wow_mutex held.
+	 */
+	bool wow_asleep;
+	/* keeps wow_asleep stable while a deferrable command is sent */
+	struct mutex wow_mutex;
+	/* sleeps in a row that the firmware was not ready for */
+	u8 wow_nacks;
 	struct notifier_block pm_nb;
 
 	/* must be last */
@@ -1283,6 +1297,7 @@ void ath11k_core_free_bdf(struct ath11k_base *ab, struct ath11k_board_data *bd);
 int ath11k_core_check_dt(struct ath11k_base *ath11k);
 int ath11k_core_check_smbios(struct ath11k_base *ab);
 void ath11k_core_halt(struct ath11k *ar);
+void ath11k_core_reset_done(struct ath11k_base *ab);
 int ath11k_core_resume_early(struct ath11k_base *ab);
 int ath11k_core_resume(struct ath11k_base *ab);
 int ath11k_core_suspend(struct ath11k_base *ab);

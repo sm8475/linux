@@ -720,6 +720,15 @@ enum mhi_ee_type mhi_get_exec_env(struct mhi_controller *mhi_cntrl);
 enum mhi_state mhi_get_mhi_state(struct mhi_controller *mhi_cntrl);
 
 /**
+ * mhi_is_suspended - Check if the host side is suspended by mhi_pm_suspend()
+ * @mhi_cntrl: MHI controller
+ *
+ * Does not access the device, which can be in another state than M3 if it
+ * does not support M3 or if it crashed in the meantime.
+ */
+bool mhi_is_suspended(struct mhi_controller *mhi_cntrl);
+
+/**
  * mhi_soc_reset - Trigger a device reset. This can be used as a last resort
  *		   to reset and recover a device.
  * @mhi_cntrl: MHI controller

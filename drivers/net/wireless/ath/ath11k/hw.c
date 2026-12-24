@@ -99,6 +99,12 @@ static void ath11k_init_wmi_config_qca6390(struct ath11k_base *ab,
 	config->num_multicast_filter_entries = 0x20;
 	config->num_wow_filters = 0x16;
 	config->num_keep_alive_pattern = 0;
+	/* Sizes used by the vendor driver. WCN6855 WLAN.HSP.2.0 firmware
+	 * allocates one TWT context per MAC from these and dereferences it
+	 * without a check when it handles WMM parameters.
+	 */
+	config->twt_ap_pdev_count = 2;
+	config->twt_ap_sta_count = 32;
 	config->flag1 |= WMI_RSRC_CFG_FLAG1_BSS_CHANNEL_INFO_64;
 }
 

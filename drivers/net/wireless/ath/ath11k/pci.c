@@ -859,27 +859,107 @@ static void ath11k_pci_power_down(struct ath11k_base *ab, bool is_suspend)
 	ath11k_pci_sw_reset(ab_pci->ab, false);
 }
 
+/* Without M3 the chip stays reachable in sleep and wakes the host with its
+ * own interrupt.
+ */
+static bool ath11k_pci_awake_in_sleep(struct ath11k_base *ab)
+{
+	return ab->actual_pm_policy == ATH11K_PM_WOW &&
+	       !test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags) &&
+	       ath11k_pci_priv(ab)->wake_irq;
+}
+
+static irqreturn_t ath11k_pci_wake_handler(int irq, void *arg)
+{
+	struct ath11k_base *ab = arg;
+
+	/* also stops a suspend that is still in progress */
+	pm_wakeup_dev_event(ab->dev, ATH11K_PCI_WAKE_HOLD_MS, true);
+
+	return IRQ_HANDLED;
+}
+
+static int ath11k_pci_request_wake_irq(struct ath11k_base *ab)
+{
+	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
+	u32 msi_data, vector;
+	int irq, num, ret;
+
+	if (!ab->wow_link_on)
+		return 0;
+
+	ret = ath11k_pcic_get_user_msi_assignment(ab, "WAKE", &num, &msi_data,
+						  &vector);
+	if (ret)
+		return ret;
+
+	irq = ath11k_pci_get_msi_irq(ab, vector);
+	if (irq < 0)
+		return irq;
+
+	ret = request_irq(irq, ath11k_pci_wake_handler, IRQF_NOBALANCING,
+			  "ath11k_wake", ab);
+	if (ret)
+		return ret;
+
+	ab_pci->wake_irq = irq;
+
+	return 0;
+}
+
+static void ath11k_pci_free_wake_irq(struct ath11k_base *ab)
+{
+	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
+
+	if (!ab_pci->wake_irq)
+		return;
+
+	free_irq(ab_pci->wake_irq, ab);
+	ab_pci->wake_irq = 0;
+}
+
 static int ath11k_pci_hif_suspend(struct ath11k_base *ab)
 {
 	struct ath11k_pci *ar_pci = ath11k_pci_priv(ab);
+	int ret;
 
-	return ath11k_mhi_suspend(ar_pci);
+	if (!test_bit(ATH11K_PCI_WAKE_ARMED, &ar_pci->flags))
+		return ath11k_mhi_suspend(ar_pci);
+
+	ret = enable_irq_wake(ar_pci->wake_irq);
+	if (ret) {
+		ath11k_warn(ab, "failed to enable wake irq: %d\n", ret);
+		return ret;
+	}
+
+	ret = ath11k_mhi_suspend(ar_pci);
+	if (ret)
+		disable_irq_wake(ar_pci->wake_irq);
+
+	return ret;
 }
 
 static int ath11k_pci_hif_resume(struct ath11k_base *ab)
 {
 	struct ath11k_pci *ar_pci = ath11k_pci_priv(ab);
 
+	if (test_bit(ATH11K_PCI_WAKE_ARMED, &ar_pci->flags))
+		disable_irq_wake(ar_pci->wake_irq);
+
 	return ath11k_mhi_resume(ar_pci);
 }
 
 static void ath11k_pci_hif_ce_irq_enable(struct ath11k_base *ab)
 {
+	clear_bit(ATH11K_PCI_WAKE_ARMED, &ath11k_pci_priv(ab)->flags);
 	ath11k_pcic_ce_irqs_enable(ab);
 }
 
 static void ath11k_pci_hif_ce_irq_disable(struct ath11k_base *ab)
 {
+	if (ath11k_pci_awake_in_sleep(ab))
+		set_bit(ATH11K_PCI_WAKE_ARMED, &ath11k_pci_priv(ab)->flags);
+
 	ath11k_pcic_ce_irq_disable_sync(ab);
 }
 
@@ -1126,6 +1206,12 @@ unsupported_wcn6855_soc:
 		goto err_ce_free;
 	}
 
+	ret = ath11k_pci_request_wake_irq(ab);
+	if (ret) {
+		ath11k_err(ab, "failed to request wake irq: %d\n", ret);
+		goto err_free_irq;
+	}
+
 	/* kernel may allocate a dummy vector before request_irq and
 	 * then allocate a real vector when request_irq is called.
 	 * So get msi_data here again to avoid spurious interrupt
@@ -1148,6 +1234,7 @@ unsupported_wcn6855_soc:
 err_free_irq:
 	/* __free_irq() expects the caller to have cleared the affinity hint */
 	ath11k_pci_set_irq_affinity_hint(ab_pci, NULL);
+	ath11k_pci_free_wake_irq(ab);
 	ath11k_pcic_free_irq(ab);
 
 err_ce_free:
@@ -1199,6 +1286,7 @@ qmi_fail:
 	ath11k_fw_destroy(ab);
 	ath11k_mhi_unregister(ab_pci);
 
+	ath11k_pci_free_wake_irq(ab);
 	ath11k_pcic_free_irq(ab);
 	ath11k_pci_free_msi(ab_pci);
 	ath11k_pci_free_region(ab_pci);
@@ -1238,6 +1326,12 @@ static __maybe_unused int ath11k_pci_pm_suspend(struct device *dev)
 	ret = ath11k_core_suspend(ab);
 	if (ret)
 		ath11k_warn(ab, "failed to suspend core: %d\n", ret);
+
+	/* A saved state tells the PCI core to leave the device in D0, which
+	 * it needs to send its wake interrupt.
+	 */
+	if (test_bit(ATH11K_PCI_WAKE_ARMED, &ath11k_pci_priv(ab)->flags))
+		pci_save_state(ath11k_pci_priv(ab)->pdev);
 
 	return 0;
 }

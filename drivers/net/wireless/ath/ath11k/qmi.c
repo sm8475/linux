@@ -7,6 +7,7 @@
 #include <linux/elf.h>
 #include <linux/export.h>
 
+#include "pcic.h"
 #include "qmi.h"
 #include "core.h"
 #include "debug.h"
@@ -1712,6 +1713,8 @@ int ath11k_qmi_host_cap_send(struct ath11k_base *ab)
 	struct qmi_wlanfw_host_cap_req_msg_v01 req;
 	struct qmi_wlanfw_host_cap_resp_msg_v01 resp;
 	struct qmi_txn txn;
+	int num_vectors;
+	u32 base_vector;
 	int ret = 0;
 
 	memset(&req, 0, sizeof(req));
@@ -1721,6 +1724,11 @@ int ath11k_qmi_host_cap_send(struct ath11k_base *ab)
 	req.num_clients = 1;
 	req.mem_cfg_mode = ab->qmi.target_mem_mode;
 	req.mem_cfg_mode_valid = 1;
+	if (ab->wow_link_on &&
+	    !ath11k_pcic_get_user_msi_assignment(ab, "WAKE", &num_vectors,
+						 &req.wake_msi, &base_vector))
+		req.wake_msi_valid = 1;
+
 	req.bdf_support_valid = 1;
 	req.bdf_support = 1;
 
