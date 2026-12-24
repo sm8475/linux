@@ -368,7 +368,12 @@ static int adc7_do_conversion(struct adc5_chip *adc,
 	}
 
 	/* No support for polling mode at present */
-	wait_for_completion_timeout(&adc->complete, ADC7_CONV_TIMEOUT);
+	ret = wait_for_completion_timeout(&adc->complete, ADC7_CONV_TIMEOUT);
+	if (!ret) {
+		dev_err(adc->dev, "conversion timed out\n");
+		ret = -ETIMEDOUT;
+		goto unlock;
+	}
 
 	ret = adc5_read(adc, ADC5_USR_STATUS1, &status, 1);
 	if (ret)
@@ -376,6 +381,12 @@ static int adc7_do_conversion(struct adc5_chip *adc,
 
 	if (status & ADC5_USR_STATUS1_CONV_FAULT) {
 		dev_err(adc->dev, "Unexpected conversion fault\n");
+		ret = -EIO;
+		goto unlock;
+	}
+
+	if (!(status & ADC5_USR_STATUS1_EOC)) {
+		dev_err(adc->dev, "conversion not complete\n");
 		ret = -EIO;
 		goto unlock;
 	}
