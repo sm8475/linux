@@ -752,6 +752,15 @@ static int dwc3_qcom_pm_suspend(struct device *dev)
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
 
+	/*
+	 * A runtime suspended gadget has nothing left to do. Its power domain is
+	 * off and stays off if the suspend is aborted before the noirq phase, so
+	 * it must be left to runtime PM to turn the clocks on again.
+	 */
+	if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_DEVICE &&
+	    pm_runtime_suspended(dev))
+		return 0;
+
 	ret = dwc3_pm_suspend(&qcom->dwc);
 	if (ret)
 		return ret;
@@ -771,6 +780,9 @@ static int dwc3_qcom_pm_resume(struct device *dev)
 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
+
+	if (!qcom->pm_suspended)
+		return 0;
 
 	ret = dwc3_qcom_resume(qcom, wakeup);
 	if (ret)
