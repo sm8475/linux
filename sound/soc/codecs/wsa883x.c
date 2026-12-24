@@ -443,6 +443,7 @@
 #define SWRS_SCP_HOST_CLK_DIV2_CTL_BANK(m)	(0xE0 + 0x10 * (m))
 
 #define WSA883X_MAX_SWR_PORTS   4
+#define WSA883X_ATTACH_TIMEOUT_MS	1000
 #define WSA883X_RATES (SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
 			SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000 |\
 			SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_192000 |\
@@ -487,6 +488,8 @@ struct wsa883x_priv {
 	int dev_mode;
 	int comp_offset;
 	bool hw_init;
+	/* The register cache holds the initial settings and all later changes. */
+	bool configured;
 	/*
 	 * Protects temperature reading code (related to speaker protection) and
 	 * fields: temperature and pa_on.
@@ -1067,9 +1070,6 @@ static int wsa883x_init(struct wsa883x_priv *wsa883x)
 	struct regmap *regmap = wsa883x->regmap;
 	int variant, version, ret;
 
-	if (wsa883x->hw_init)
-		return 0;
-
 	ret = regmap_read(regmap, WSA883X_OTP_REG_0, &variant);
 	if (ret)
 		return ret;
@@ -1113,7 +1113,7 @@ static int wsa883x_init(struct wsa883x_priv *wsa883x)
 				   wsa883x->comp_offset);
 	}
 
-	wsa883x->hw_init = true;
+	wsa883x->configured = true;
 
 	return 0;
 }
@@ -1122,12 +1122,35 @@ static int wsa883x_update_status(struct sdw_slave *slave,
 				 enum sdw_slave_status status)
 {
 	struct wsa883x_priv *wsa883x = dev_get_drvdata(&slave->dev);
+	struct regmap *regmap = wsa883x->regmap;
+	int ret;
 
-	if (status == SDW_SLAVE_UNATTACHED)
+	if (status == SDW_SLAVE_UNATTACHED) {
 		wsa883x->hw_init = false;
+		regcache_cache_only(regmap, true);
+		regcache_mark_dirty(regmap);
+		return 0;
+	}
 
-	if (status == SDW_SLAVE_ATTACHED && slave->dev_num > 0)
-		return wsa883x_init(wsa883x);
+	if (wsa883x->hw_init || status != SDW_SLAVE_ATTACHED || !slave->dev_num)
+		return 0;
+
+	/*
+	 * The amplifier may drop off when the bus leaves clock stop, and comes
+	 * back with its registers reset, before or without a runtime resume.
+	 */
+	regcache_cache_only(regmap, false);
+	if (wsa883x->configured)
+		ret = regcache_sync(regmap);
+	else
+		ret = wsa883x_init(wsa883x);
+	if (ret) {
+		regcache_cache_only(regmap, true);
+		regcache_mark_dirty(regmap);
+		return ret;
+	}
+
+	wsa883x->hw_init = true;
 
 	return 0;
 }
@@ -1885,6 +1908,11 @@ static int wsa883x_probe(struct sdw_slave *pdev,
 
 	pdev->prop.sink_ports = GENMASK(WSA883X_PORT_BOOST, 0);
 	pdev->prop.source_ports = BIT(WSA883X_PORT_VISENSE);
+	/*
+	 * The amplifier drops off the bus when the clock starts again and does
+	 * not come back by itself. Have the controller restart the bus.
+	 */
+	pdev->prop.clk_stop_mode1 = true;
 	pdev->prop.simple_clk_stop_capable = true;
 	pdev->prop.sink_dpn_prop = wsa_sink_dpn_prop;
 	pdev->prop.src_dpn_prop = wsa_src_dpn_prop;
@@ -1929,7 +1957,12 @@ static int wsa883x_probe(struct sdw_slave *pdev,
 		char tz_name[THERMAL_NAME_LENGTH];
 		struct thermal_zone_device *tz;
 
-		/* dev_name() is too long for a zone name */
+		/*
+		 * The zone has no trips and is only read on request. Leave it
+		 * disabled, else the core reads it after every system sleep and
+		 * thereby starts the bus and the audio DSP.
+		 * dev_name() is too long for a zone name.
+		 */
 		scnprintf(tz_name, sizeof(tz_name), "wsa-%d-%u",
 			  pdev->bus->id, pdev->id.unique_id);
 		tz = thermal_tripless_zone_device_register(tz_name, wsa883x,
@@ -1941,7 +1974,6 @@ static int wsa883x_probe(struct sdw_slave *pdev,
 			ret = devm_add_action_or_reset(dev, wsa883x_tz_unregister, tz);
 			if (ret)
 				goto err;
-			thermal_zone_device_enable(tz);
 		}
 	}
 
@@ -1969,8 +2001,15 @@ static int wsa883x_runtime_suspend(struct device *dev)
 
 static int wsa883x_runtime_resume(struct device *dev)
 {
+	struct wsa883x_priv *wsa883x = dev_get_drvdata(dev);
 	struct regmap *regmap = dev_get_regmap(dev, NULL);
 	int ret;
+
+	if (!wsa883x->hw_init) {
+		ret = sdw_slave_wait_for_init(wsa883x->slave, WSA883X_ATTACH_TIMEOUT_MS);
+		if (ret)
+			return ret;
+	}
 
 	regcache_cache_only(regmap, false);
 	ret = regcache_sync(regmap);
@@ -1985,6 +2024,7 @@ static int wsa883x_runtime_resume(struct device *dev)
 
 static const struct dev_pm_ops wsa883x_pm_ops = {
 	RUNTIME_PM_OPS(wsa883x_runtime_suspend, wsa883x_runtime_resume, NULL)
+	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 };
 
 static const struct sdw_device_id wsa883x_swr_id[] = {

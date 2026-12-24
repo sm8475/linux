@@ -2436,6 +2436,7 @@ static int tx_macro_runtime_resume(struct device *dev)
 
 static const struct dev_pm_ops tx_macro_pm_ops = {
 	RUNTIME_PM_OPS(tx_macro_runtime_suspend, tx_macro_runtime_resume, NULL)
+	LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 };
 
 static const struct tx_macro_data lpass_ver_9 = {
