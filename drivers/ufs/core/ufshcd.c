@@ -1156,7 +1156,8 @@ int ufshcd_opp_config_clks(struct device *dev, struct opp_table *opp_table,
 
 			trace_ufshcd_clk_scaling(hba,
 				(scaling_down ? "scaled down" : "scaled up"),
-				clki->name, hba->clk_scaling.target_freq, freq);
+				clki->name, clki->curr_freq, freq);
+			clki->curr_freq = freq;
 		}
 	}
 
