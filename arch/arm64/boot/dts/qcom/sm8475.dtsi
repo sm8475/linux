@@ -17,12 +17,66 @@
 	compatible = "qcom,sm8475-camcc";
 };
 
+/*
+ * Relative speed and power of the three CPU clusters, from the vendor device tree.
+ * The scheduler uses them to choose a CPU.
+ */
+&cpu0 {
+	capacity-dmips-mhz = <1024>;
+	dynamic-power-coefficient = <100>;
+};
+
+&cpu1 {
+	capacity-dmips-mhz = <1024>;
+	dynamic-power-coefficient = <100>;
+};
+
+&cpu2 {
+	capacity-dmips-mhz = <1024>;
+	dynamic-power-coefficient = <100>;
+};
+
+&cpu3 {
+	capacity-dmips-mhz = <1024>;
+	dynamic-power-coefficient = <100>;
+};
+
+&cpu4 {
+	capacity-dmips-mhz = <2253>;
+	dynamic-power-coefficient = <257>;
+};
+
+&cpu5 {
+	capacity-dmips-mhz = <2253>;
+	dynamic-power-coefficient = <257>;
+};
+
+&cpu6 {
+	capacity-dmips-mhz = <2253>;
+	dynamic-power-coefficient = <257>;
+};
+
+&cpu7 {
+	capacity-dmips-mhz = <2386>;
+	dynamic-power-coefficient = <509>;
+};
+
+/*
+ * There is no driver for this version of the engine. While the node is enabled, the
+ * buses wait for it and stay at their highest speed.
+ */
+&crypto {
+	status = "disabled";
+};
+
 &dispcc {
 	compatible = "qcom,sm8475-dispcc";
 };
 
 &gcc {
 	compatible = "qcom,sm8475-gcc";
+	power-domains = <&rpmhpd RPMHPD_CX>,
+			<&rpmhpd RPMHPD_MX>;
 };
 
 &gpu {
@@ -100,6 +154,30 @@
 	compatible = "qcom,sm8475-gpucc";
 };
 
+/* Follows the clock of the storage controller; without this it stays at 150 MHz */
+&ice {
+	operating-points-v2 = <&ice_opp_table>;
+
+	ice_opp_table: opp-table {
+		compatible = "operating-points-v2";
+
+		opp-75000000 {
+			opp-hz = /bits/ 64 <75000000>;
+			required-opps = <&rpmhpd_opp_low_svs>;
+		};
+
+		opp-150000000 {
+			opp-hz = /bits/ 64 <150000000>;
+			required-opps = <&rpmhpd_opp_svs>;
+		};
+
+		opp-300000000 {
+			opp-hz = /bits/ 64 <300000000>;
+			required-opps = <&rpmhpd_opp_nom>;
+		};
+	};
+};
+
 &pcie0_phy {
 	compatible = "qcom,sm8475-qmp-gen3x1-pcie-phy";
 };
@@ -123,6 +201,346 @@
 		#phy-cells = <0>;
 
 		status = "disabled";
+	};
+
+	iris: video-codec@aa00000 {
+		compatible = "qcom,sm8450-iris";
+		reg = <0 0x0aa00000 0 0xf0000>;
+		interrupts = <GIC_SPI 174 IRQ_TYPE_LEVEL_HIGH>;
+
+		power-domains = <&videocc VIDEO_CC_MVS0C_GDSC>,
+				<&videocc VIDEO_CC_MVS0_GDSC>,
+				<&rpmhpd RPMHPD_MXC>,
+				<&rpmhpd RPMHPD_MMCX>;
+		power-domain-names = "venus", "vcodec0", "mxc", "mmcx";
+		operating-points-v2 = <&iris_opp_table>;
+
+		clocks = <&gcc GCC_VIDEO_AXI0_CLK>,
+			 <&videocc VIDEO_CC_MVS0C_CLK>,
+			 <&videocc VIDEO_CC_MVS0_CLK>;
+		clock-names = "iface", "core", "vcodec0_core";
+
+		interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &config_noc SLAVE_VENUS_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
+				<&mmss_noc MASTER_VIDEO QCOM_ICC_TAG_ALWAYS
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+		interconnect-names = "cpu-cfg", "video-mem";
+
+		memory-region = <&video_mem>;
+
+		resets = <&gcc GCC_VIDEO_AXI0_CLK_ARES>,
+			 <&videocc VIDEO_CC_MVS0C_CLK_ARES>;
+		reset-names = "bus", "core";
+
+		/*
+		 * Not dma-coherent: the GPU driver writes its buffers past the CPU caches,
+		 * and a video unit that looks into the caches would read old data.
+		 */
+		iommus = <&apps_smmu 0x2180 0x400>,
+			 <&apps_smmu 0x2187 0x400>;
+
+		status = "disabled";
+
+		/* Buffers that hold no pictures go through a stream of their own */
+		secure-nonpixel {
+			compatible = "qcom,sm8450-iris-cp-nonpixel";
+			iommus = <&apps_smmu 0x2184 0x400>;
+			dma-noncoherent;
+		};
+
+		iris_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-240000000 {
+				opp-hz = /bits/ 64 <240000000>;
+				required-opps = <&rpmhpd_opp_svs>,
+						<&rpmhpd_opp_low_svs>;
+			};
+
+			opp-338000000 {
+				opp-hz = /bits/ 64 <338000000>;
+				required-opps = <&rpmhpd_opp_svs>,
+						<&rpmhpd_opp_svs>;
+			};
+
+			opp-366000000 {
+				opp-hz = /bits/ 64 <366000000>;
+				required-opps = <&rpmhpd_opp_svs_l1>,
+						<&rpmhpd_opp_svs_l1>;
+			};
+
+			opp-444000000 {
+				opp-hz = /bits/ 64 <444000000>;
+				required-opps = <&rpmhpd_opp_nom>,
+						<&rpmhpd_opp_nom>;
+			};
+		};
+	};
+
+	camss: isp@acb7000 {
+		compatible = "qcom,sm8475-camss";
+
+		reg = <0 0x0acb7000 0 0xd00>,
+		      <0 0x0acb9000 0 0xd00>,
+		      <0 0x0acbb000 0 0xd00>,
+		      <0 0x0acc6000 0 0xa00>,
+		      <0 0x0acca000 0 0xa00>,
+		      <0 0x0acb6000 0 0x1000>,
+		      <0 0x0ace4000 0 0x2000>,
+		      <0 0x0ace6000 0 0x2000>,
+		      <0 0x0ace8000 0 0x2000>,
+		      <0 0x0acea000 0 0x2000>,
+		      <0 0x0acec000 0 0x2000>,
+		      <0 0x0acee000 0 0x2000>,
+		      <0 0x0ac62000 0 0xf000>,
+		      <0 0x0ac71000 0 0xf000>,
+		      <0 0x0ac80000 0 0xf000>,
+		      <0 0x0acc7000 0 0x1800>,
+		      <0 0x0accb000 0 0x1800>;
+		reg-names = "csid0",
+			    "csid1",
+			    "csid2",
+			    "csid_lite0",
+			    "csid_lite1",
+			    "csid_wrapper",
+			    "csiphy0",
+			    "csiphy1",
+			    "csiphy2",
+			    "csiphy3",
+			    "csiphy4",
+			    "csiphy5",
+			    "vfe0",
+			    "vfe1",
+			    "vfe2",
+			    "vfe_lite0",
+			    "vfe_lite1";
+
+		clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
+			 <&camcc CAM_CC_CPAS_AHB_CLK>,
+			 <&camcc CAM_CC_CPAS_FAST_AHB_CLK>,
+			 <&camcc CAM_CC_CPAS_IFE_LITE_CLK>,
+			 <&camcc CAM_CC_CPAS_IFE_0_CLK>,
+			 <&camcc CAM_CC_CPAS_IFE_1_CLK>,
+			 <&camcc CAM_CC_CPAS_IFE_2_CLK>,
+			 <&camcc CAM_CC_CSID_CLK>,
+			 <&camcc CAM_CC_CSIPHY0_CLK>,
+			 <&camcc CAM_CC_CSI0PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY1_CLK>,
+			 <&camcc CAM_CC_CSI1PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY2_CLK>,
+			 <&camcc CAM_CC_CSI2PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY3_CLK>,
+			 <&camcc CAM_CC_CSI3PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY4_CLK>,
+			 <&camcc CAM_CC_CSI4PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY5_CLK>,
+			 <&camcc CAM_CC_CSI5PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSID_CSIPHY_RX_CLK>,
+			 <&gcc GCC_CAMERA_HF_AXI_CLK>,
+			 <&camcc CAM_CC_IFE_0_CLK>,
+			 <&camcc CAM_CC_IFE_0_FAST_AHB_CLK>,
+			 <&camcc CAM_CC_IFE_1_CLK>,
+			 <&camcc CAM_CC_IFE_1_FAST_AHB_CLK>,
+			 <&camcc CAM_CC_IFE_2_CLK>,
+			 <&camcc CAM_CC_IFE_2_FAST_AHB_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_AHB_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_CPHY_RX_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_CSID_CLK>;
+		clock-names = "camnoc_axi",
+			      "cpas_ahb",
+			      "cpas_fast_ahb_clk",
+			      "cpas_ife_lite",
+			      "cpas_vfe0",
+			      "cpas_vfe1",
+			      "cpas_vfe2",
+			      "csid",
+			      "csiphy0",
+			      "csiphy0_timer",
+			      "csiphy1",
+			      "csiphy1_timer",
+			      "csiphy2",
+			      "csiphy2_timer",
+			      "csiphy3",
+			      "csiphy3_timer",
+			      "csiphy4",
+			      "csiphy4_timer",
+			      "csiphy5",
+			      "csiphy5_timer",
+			      "csiphy_rx",
+			      "gcc_axi_hf",
+			      "vfe0",
+			      "vfe0_fast_ahb",
+			      "vfe1",
+			      "vfe1_fast_ahb",
+			      "vfe2",
+			      "vfe2_fast_ahb",
+			      "vfe_lite",
+			      "vfe_lite_ahb",
+			      "vfe_lite_cphy_rx",
+			      "vfe_lite_csid";
+
+		interrupts = <GIC_SPI 464 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 466 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 640 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 468 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 359 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 477 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 478 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 479 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 448 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 122 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 89 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 465 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 467 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 641 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 469 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 360 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "csid0",
+				  "csid1",
+				  "csid2",
+				  "csid_lite0",
+				  "csid_lite1",
+				  "csiphy0",
+				  "csiphy1",
+				  "csiphy2",
+				  "csiphy3",
+				  "csiphy4",
+				  "csiphy5",
+				  "vfe0",
+				  "vfe1",
+				  "vfe2",
+				  "vfe_lite0",
+				  "vfe_lite1";
+
+		interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
+				<&mmss_noc MASTER_CAMNOC_HF QCOM_ICC_TAG_ALWAYS
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+		interconnect-names = "ahb",
+				     "hf_0_mnoc";
+
+		iommus = <&apps_smmu 0x800 0x460>;
+
+		power-domains = <&camcc IFE_0_GDSC>,
+				<&camcc IFE_1_GDSC>,
+				<&camcc IFE_2_GDSC>,
+				<&camcc TITAN_TOP_GDSC>;
+		power-domain-names = "ife0",
+				     "ife1",
+				     "ife2",
+				     "top";
+
+		status = "disabled";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+			};
+
+			port@1 {
+				reg = <1>;
+			};
+
+			port@2 {
+				reg = <2>;
+			};
+
+			port@3 {
+				reg = <3>;
+			};
+
+			port@4 {
+				reg = <4>;
+			};
+
+			port@5 {
+				reg = <5>;
+			};
+		};
+	};
+
+	llcc_bwmon: pmu@19091000 {
+		compatible = "qcom,sm8450-llcc-bwmon", "qcom,sc7280-llcc-bwmon";
+		reg = <0 0x19091000 0 0x1000>;
+		interrupts = <GIC_SPI 81 IRQ_TYPE_LEVEL_HIGH>;
+		interconnects = <&mc_virt MASTER_LLCC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ACTIVE_ONLY>;
+		operating-points-v2 = <&llcc_bwmon_opp_table>;
+
+		/* Memory clock times 4 bytes */
+		llcc_bwmon_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-0 {
+				opp-peak-kBps = <(547000 * 4)>;
+			};
+
+			opp-1 {
+				opp-peak-kBps = <(768000 * 4)>;
+			};
+
+			opp-2 {
+				opp-peak-kBps = <(1555000 * 4)>;
+			};
+
+			opp-3 {
+				opp-peak-kBps = <(1708000 * 4)>;
+			};
+
+			opp-4 {
+				opp-peak-kBps = <(2092000 * 4)>;
+			};
+
+			opp-5 {
+				opp-peak-kBps = <(2736000 * 4)>;
+			};
+
+			opp-6 {
+				opp-peak-kBps = <(3196000 * 4)>;
+			};
+		};
+	};
+
+	cpu_bwmon: pmu@190b6400 {
+		compatible = "qcom,sm8450-cpu-bwmon", "qcom,sdm845-bwmon";
+		reg = <0 0x190b6400 0 0x600>;
+		interrupts = <GIC_SPI 581 IRQ_TYPE_LEVEL_HIGH>;
+		interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &gem_noc SLAVE_LLCC QCOM_ICC_TAG_ACTIVE_ONLY>;
+		operating-points-v2 = <&cpu_bwmon_opp_table>;
+
+		/* Cache clock times 16 bytes */
+		cpu_bwmon_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-0 {
+				opp-peak-kBps = <(300000 * 16)>;
+			};
+
+			opp-1 {
+				opp-peak-kBps = <(466000 * 16)>;
+			};
+
+			opp-2 {
+				opp-peak-kBps = <(600000 * 16)>;
+			};
+
+			opp-3 {
+				opp-peak-kBps = <(806000 * 16)>;
+			};
+
+			opp-4 {
+				opp-peak-kBps = <(933000 * 16)>;
+			};
+
+			opp-5 {
+				opp-peak-kBps = <(1066000 * 16)>;
+			};
+		};
 	};
 };
 
@@ -162,6 +580,63 @@
  * However, pll_clk is a debug mux output which doesn't get used in practice, so leave it as is.
  */
 
+/*
+ * The vendor clock driver asks for the nominal level at 300 MHz. On the ThinkPhone the
+ * storage link reports errors there as soon as memory and buses slow down; one level
+ * more, which the vendor uses for its faster storage clocks, is stable.
+ */
+&ufs_mem_hc {
+	operating-points-v2 = <&ufs_opp_table>;
+	required-opps = <&rpmhpd_opp_turbo>;
+	/delete-property/ freq-table-hz;
+
+	/* Clocks in the order of clock-names; only core and unipro change */
+	ufs_opp_table: opp-table {
+		compatible = "operating-points-v2";
+
+		opp-75000000 {
+			opp-hz = /bits/ 64 <75000000>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <75000000>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>;
+			required-opps = <&rpmhpd_opp_low_svs>;
+		};
+
+		opp-150000000 {
+			opp-hz = /bits/ 64 <150000000>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <150000000>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>;
+			required-opps = <&rpmhpd_opp_nom>;
+		};
+
+		opp-300000000 {
+			opp-hz = /bits/ 64 <300000000>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <300000000>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>,
+				 /bits/ 64 <0>;
+			required-opps = <&rpmhpd_opp_turbo>;
+		};
+	};
+};
+
+/* The level that the 200 MHz controller clock needs */
+&usb_1 {
+	required-opps = <&rpmhpd_opp_nom>;
+};
+
 &usb_1_hsphy {
 	compatible = "qcom,sm8475-snps-eusb2-phy", "qcom,sm8550-snps-eusb2-phy";
 	reg = <0 0x088e3000 0 0x154>;
@@ -173,4 +648,231 @@
 
 &videocc {
 	compatible = "qcom,sm8475-videocc";
+};
+
+/*
+ * Slow a CPU cluster down from 80 degrees on. With the 90 degrees of sm8450.dtsi, all
+ * CPUs under load still reached 95 degrees within seconds.
+ */
+/ {
+	thermal-zones {
+		cpu0-thermal {
+			polling-delay-passive = <50>;
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu0_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu1-thermal {
+			polling-delay-passive = <50>;
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu1_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu2-thermal {
+			polling-delay-passive = <50>;
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu2_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu3-thermal {
+			polling-delay-passive = <50>;
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu3_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu4-top-thermal {
+			polling-delay-passive = <50>;
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu4_top_alert0>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu4-bottom-thermal {
+			polling-delay-passive = <50>;
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu4_bottom_alert0>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu5-top-thermal {
+			polling-delay-passive = <50>;
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu5_top_alert0>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu5-bottom-thermal {
+			polling-delay-passive = <50>;
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu5_bottom_alert0>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu6-top-thermal {
+			polling-delay-passive = <50>;
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu6_top_alert0>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu6-bottom-thermal {
+			polling-delay-passive = <50>;
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu6_bottom_alert0>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu7-top-thermal {
+			polling-delay-passive = <50>;
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu7_top_alert0>;
+					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu7-middle-thermal {
+			polling-delay-passive = <50>;
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu7_middle_alert0>;
+					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu7-bottom-thermal {
+			polling-delay-passive = <50>;
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu7_bottom_alert0>;
+					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
+
+&cpu0_alert0 {
+	temperature = <80000>;
+};
+
+&cpu1_alert0 {
+	temperature = <80000>;
+};
+
+&cpu2_alert0 {
+	temperature = <80000>;
+};
+
+&cpu3_alert0 {
+	temperature = <80000>;
+};
+
+&cpu4_top_alert0 {
+	temperature = <80000>;
+};
+
+&cpu4_bottom_alert0 {
+	temperature = <80000>;
+};
+
+&cpu5_top_alert0 {
+	temperature = <80000>;
+};
+
+&cpu5_bottom_alert0 {
+	temperature = <80000>;
+};
+
+&cpu6_top_alert0 {
+	temperature = <80000>;
+};
+
+&cpu6_bottom_alert0 {
+	temperature = <80000>;
+};
+
+&cpu7_top_alert0 {
+	temperature = <80000>;
+};
+
+&cpu7_middle_alert0 {
+	temperature = <80000>;
+};
+
+&cpu7_bottom_alert0 {
+	temperature = <80000>;
 };

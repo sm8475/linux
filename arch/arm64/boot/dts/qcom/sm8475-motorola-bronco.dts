@@ -21,6 +21,7 @@
 #include "pm8450.dtsi"
 #include "pmk8350.dtsi"
 #include "pmr735a.dtsi"
+#include "sm8475-motorola-bronco-stock-dtbo.dtsi"
 
 /* Delete non-applicable reserved memory nodes */
 /delete-node/ &qheebsp_reserved_mem;
@@ -41,7 +42,6 @@
 /delete-node/ &spu_modem_shared_mem;
 /delete-node/ &spu_tz_shared_mem;
 /delete-node/ &uefi_log_mem;
-/delete-node/ &video_mem;
 /delete-node/ &xbl_dt_log_mem;
 /delete-node/ &xbl_ramdump_mem;
 /delete-node/ &xbl_sc_mem2;
@@ -50,6 +50,7 @@
 / {
 	model = "bronco";
 	qcom,msm-id = <QCOM_ID_SM8475 0x10000>;
+	qcom,board-id = <0 0>;
 	compatible = "motorola,bronco", "qcom,sm8475", "qcom,sm8450";
 
 	aliases {
@@ -85,6 +86,22 @@
 		key-volumeup {
 			gpios = <&pm8350_gpios 6 GPIO_ACTIVE_LOW>;
 			linux,code = <KEY_VOLUMEUP>;
+		};
+	};
+
+	/* Under the display. Its data lines belong to the secure world and are not described. */
+	fingerprint-sensor {
+		compatible = "egistec,et528";
+		vcc-supply = <&vreg_l9c_3p3>;
+		reset-gpios = <&tlmm 42 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&fingerprint_reset>;
+		pinctrl-names = "default";
+	};
+
+	/* Where Android's init finds the partitions */
+	firmware {
+		android {
+			boot_devices = "soc@0/1d84000.ufshc";
 		};
 	};
 
@@ -134,12 +151,36 @@
 			no-map;
 		};
 
+		/* Kernel log of the last crash, at the address the bootloader keeps */
+		ramoops@ae000000 {
+			compatible = "ramoops";
+			reg = <0x0 0xae000000 0x0 0x60000>;
+			console-size = <0x40000>;
+			record-size = <0x20000>;
+			no-map;
+		};
+
+		/* Lent to the secure world while it runs key storage or fingerprint matching */
+		qseecom_mem: qseecom-region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x0 0x0 0x0 0xffffffff>;
+			alignment = <0x0 0x400000>;
+			size = <0x0 0x3400000>;
+			reusable;
+		};
+
 		/*
-		 * If this node isn't present in the device tree the bootloader will shut down the display and controller.
-		 * With this hack we can claim back approximately 33 MiB of reserved memory back.
-		 * 0x2b00000 (hardcoded by bootloader) - 2400 * 1080 * 4 = 45088768 - 10368000 = 34720768 bytes
+		 * The bootloader looks for this node and switches the display off when
+		 * it is missing. Left empty, the 43 MiB that the bootloader reserves for
+		 * its picture are not taken from Linux. The picture itself needs 10 MiB,
+		 * see the node above for the memory that stays reserved.
 		 */
 		splash_region {};
+	};
+
+	qseecom {
+		compatible = "omamobile,qseecom-compat";
+		memory-region = <&qseecom_mem>;
 	};
 
 	__symbols__ {
@@ -168,10 +209,16 @@
 					hysteresis = <1000>;
 					type = "passive";
 				};
+
+				active-config1 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
 			};
 		};
 
-		cam-flash-thermal {
+		schg-thermal {
 			thermal-sensors = <&pmk8350_adc_tm 2>;
 
 			trips {
@@ -180,10 +227,16 @@
 					hysteresis = <1000>;
 					type = "passive";
 				};
+
+				active-config1 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
 			};
 		};
 
-		hot-pocket-thermal {
+		chg-thermal {
 			thermal-sensors = <&pmk8350_adc_tm 3>;
 
 			trips {
@@ -192,10 +245,16 @@
 					hysteresis = <1000>;
 					type = "passive";
 				};
+
+				active-config1 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
 			};
 		};
 
-		wide-rfc-thermal {
+		conn-thermal {
 			thermal-sensors = <&pmk8350_adc_tm 4>;
 
 			trips {
@@ -204,10 +263,16 @@
 					hysteresis = <1000>;
 					type = "passive";
 				};
+
+				active-config1 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
 			};
 		};
 
-		rear-tof-thermal {
+		cam-thermal {
 			thermal-sensors = <&pmk8350_adc_tm 5>;
 
 			trips {
@@ -216,10 +281,16 @@
 					hysteresis = <1000>;
 					type = "passive";
 				};
+
+				active-config1 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
 			};
 		};
 
-		usb-conn-thermal {
+		quiet-thermal {
 			thermal-sensors = <&pmk8350_adc_tm 6>;
 
 			trips {
@@ -228,14 +299,26 @@
 					hysteresis = <1000>;
 					type = "passive";
 				};
+
+				active-config1 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
 			};
 		};
 
-		wl-chg-thermal {
+		wchg-thermal {
 			thermal-sensors = <&pmk8350_adc_tm 7>;
 
 			trips {
 				active-config0 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+
+				active-config1 {
 					temperature = <125000>;
 					hysteresis = <1000>;
 					type = "passive";
@@ -247,6 +330,8 @@
 	vcam_f_avdd_2p8: vcam-f-avdd-regulator {
 		compatible = "regulator-fixed";
 		regulator-name = "vcam_f_avdd_2p8";
+		pinctrl-0 = <&cam_front_avdd_en>;
+		pinctrl-names = "default";
 		gpio = <&tlmm 10 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		vin-supply = <&vreg_bob>;
@@ -257,6 +342,8 @@
 	vcam_m_avdd_2p8: vcam-m-avdd-regulator {
 		compatible = "regulator-fixed";
 		regulator-name = "vcam_m_avdd_2p8";
+		pinctrl-0 = <&cam_main_avdd_en>;
+		pinctrl-names = "default";
 		gpio = <&tlmm 68 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		vin-supply = <&vreg_bob>;
@@ -267,6 +354,8 @@
 	vcam_m_dvdd_1p1: vcam-m-dvdd-regulator {
 		compatible = "regulator-fixed";
 		regulator-name = "vcam_m_dvdd_1p1";
+		pinctrl-0 = <&cam_main_dvdd_en>;
+		pinctrl-names = "default";
 		gpio = <&tlmm 11 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		vin-supply = <&vreg_s12b_1p25>;
@@ -329,6 +418,33 @@
 		vddrfa1p9-supply = <&vreg_s1c_1p86>;
 		vddpcie1p3-supply = <&vreg_s12b_1p25>;
 		vddpcie1p9-supply = <&vreg_s1c_1p86>;
+		vddasd-supply = <&vreg_l7e_2p8>;
+		vddipa-supply = <&vreg_s3e_2p2>;
+
+		/*
+		 * Voltage range that the chip needs while it is on. Most of these supplies are
+		 * shared, so the driver asks only as long as Wi-Fi or Bluetooth is in use.
+		 * The values are those of the vendor device tree.
+		 */
+		qcom,vddaon-microvolt = <966000 1170000>;
+		qcom,vddpmu-microvolt = <1350000 2040000>;
+		qcom,vddpmumx-microvolt = <1012000 1040000>;
+		qcom,vddpmucx-microvolt = <966000 1170000>;
+		qcom,vddrfa0p95-microvolt = <966000 1170000>;
+		qcom,vddrfa1p3-microvolt = <1350000 2040000>;
+		qcom,vddrfa1p9-microvolt = <1900000 2024000>;
+		qcom,vddpcie1p3-microvolt = <1350000 2040000>;
+		qcom,vddpcie1p9-microvolt = <1900000 2024000>;
+		qcom,vddasd-microvolt = <2800000 2800000>;
+		qcom,vddipa-microvolt = <2200000 2210000>;
+
+		/* The chip needs these pauses when only one of its two halves was on */
+		qcom,bt-off-wlan-delay-ms = <100>;
+		qcom,wlan-off-bt-delay-ms = <500>;
+
+		pinctrl-0 = <&wlan_en_active>;
+		pinctrl-1 = <&wlan_en_sleep>;
+		pinctrl-names = "wlan-active", "wlan-sleep";
 
 		wlan-enable-gpios = <&tlmm 80 GPIO_ACTIVE_HIGH>;
 		bt-enable-gpios = <&tlmm 81 GPIO_ACTIVE_HIGH>;
@@ -446,7 +562,7 @@
 		};
 
 		vreg_l5b_0p88: ldo5 {
-			regulator-min-microvolt = <720000>;
+			regulator-min-microvolt = <880000>;
 			regulator-max-microvolt = <958000>;
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
@@ -582,9 +698,10 @@
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
-		vreg_l9c_3p0: ldo9 {
-			regulator-min-microvolt = <2700000>;
-			regulator-max-microvolt = <3300000>;
+		/* The vendor asks for 3.3 V; the regulator's next step below is 3.296 V */
+		vreg_l9c_3p3: ldo9 {
+			regulator-min-microvolt = <3296000>;
+			regulator-max-microvolt = <3296000>;
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
 						   RPMH_REGULATOR_MODE_HPM>;
@@ -611,7 +728,7 @@
 
 		vreg_l12c_1p8: ldo12 {
 			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <1980000>;
+			regulator-max-microvolt = <1800000>;
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
 						   RPMH_REGULATOR_MODE_HPM>;
@@ -619,8 +736,8 @@
 		};
 
 		vreg_l13c_3p0: ldo13 {
-			regulator-min-microvolt = <2700000>;
-			regulator-max-microvolt = <3544000>;
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3000000>;
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
 						   RPMH_REGULATOR_MODE_HPM>;
@@ -673,18 +790,10 @@
 			regulator-max-microvolt = <1040000>;
 		};
 
+		/* Transmit amplifier of Wi-Fi and Bluetooth. The vendor asks for 2.2 V. */
 		vreg_s3e_2p2: smps3 {
-			/*
-			 * Downstream specifies a minimum voltage of 300 mV, but that's nowhere near enough for the WCN6856's iPA to work.
-			 * However, the downstream driver specifies a fixed voltage of 2200 mV, so use that as the minimum voltage instead.
-			 */
 			regulator-min-microvolt = <2200000>;
-			regulator-max-microvolt = <2352000>;
-			/*
-			 * TODO: Add iPA supply on somewhere (?) instead of leaving the regulator always on.
-			 * This has to be done for now, otherwise the iPA won't work.
-			 */
-			regulator-always-on;
+			regulator-max-microvolt = <2210000>;
 		};
 
 		vreg_l1e_0p8: ldo1 {
@@ -791,18 +900,123 @@
 	};
 };
 
+&camss {
+	status = "okay";
+	vdda-phy-supply = <&vreg_l5b_0p88>;
+	vdda-pll-supply = <&vreg_l10c_1p2>;
+
+	ports {
+		port@0 {
+			camss_csiphy0_in: endpoint {
+				clock-lanes = <4>;
+				data-lanes = <0>;
+				remote-endpoint = <&depth_camera_out>;
+			};
+		};
+
+		port@1 {
+			camss_csiphy1_in: endpoint {
+				bus-type = <4>;
+				clock-lanes = <4>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&cam_uw_out>;
+			};
+		};
+
+		port@2 {
+			camss_csiphy2_in: endpoint {
+				bus-type = <1>;
+				data-lanes = <0 1 2>;
+				remote-endpoint = <&cam_main_out>;
+			};
+		};
+
+		port@3 {
+			camss_csiphy3_in: endpoint {
+				bus-type = <4>;
+				clock-lanes = <4>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&cam_front_out>;
+			};
+		};
+	};
+};
+
 &cci0 {
 	status = "okay";
 };
 
 &cci0_i2c0 {
-	/* dw9784@?? (OIS IC) */
+	/* TODO: dw9784 (image stabiliser of the main camera) */
 
-	/* ov50a@20 (Main camera) */
+	cam_main: camera@10 {
+		compatible = "ovti,ov50a";
+		reg = <0x10>;
+		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clock-rates = <24000000>;
+		avdd-supply = <&vcam_m_avdd_2p8>;
+		dvdd-supply = <&vcam_m_dvdd_1p1>;
+		dovdd-supply = <&vreg_cam_dovdd>;
+		reset-gpios = <&tlmm 117 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&cam_main_mclk &cam_main_reset>;
+		pinctrl-names = "default";
+		lens-focus = <&cam_main_lens>;
+		orientation = <1>;
+		rotation = <270>;
+
+		port {
+			cam_main_out: endpoint {
+				bus-type = <1>;
+				data-lanes = <0 1 2>;
+				link-frequencies = /bits/ 64 <936000000>;
+				remote-endpoint = <&camss_csiphy2_in>;
+			};
+		};
+	};
+
+	cam_main_lens: camera-lens@c {
+		compatible = "asahi-kasei,ak7375";
+		reg = <0x0c>;
+		vdd-supply = <&vreg_cam_main_af>;
+		vio-supply = <&vreg_cam_dovdd>;
+	};
+
+	/* Factory calibration of the main camera */
+	eeprom@50 {
+		compatible = "giantec,gt24p128e", "atmel,24c128";
+		reg = <0x50>;
+		vcc-supply = <&vreg_cam_dovdd>;
+		pagesize = <32>;
+		read-only;
+	};
 };
 
 &cci0_i2c1 {
-	/* gc02m1b@6e (Depth camera) */
+	/* Depth camera, chip ID 0x02 at register 0xf0 */
+	depth_camera: camera@37 {
+		compatible = "galaxycore,gc02m1b";
+		reg = <0x37>;
+		clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		/* The driver only has settings for 19.2 MHz; stock uses 24 MHz. */
+		assigned-clock-rates = <19200000>;
+		avdd-supply = <&vreg_cam_avdd>;
+		dovdd-supply = <&vreg_cam_dovdd>;
+		reset-gpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&cam_mclk1_default &cam_depth_reset>;
+		pinctrl-names = "default";
+		orientation = <1>;
+		rotation = <270>;
+
+		port {
+			depth_camera_out: endpoint {
+				data-lanes = <1>;
+				link-frequencies = /bits/ 64 <336000000>;
+				remote-endpoint = <&camss_csiphy0_in>;
+			};
+		};
+	};
 };
 
 &cci1 {
@@ -810,11 +1024,84 @@
 };
 
 &cci1_i2c0 {
-	/* hi1336@40 (Ultra wide camera) */
+	cam_uw: camera@20 {
+		compatible = "hynix,hi1336";
+		reg = <0x20>;
+		clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clock-rates = <24000000>;
+		avdd-supply = <&vreg_cam_avdd>;
+		dvdd-supply = <&vreg_cam_uw_dvdd>;
+		dovdd-supply = <&vreg_cam_dovdd>;
+		reset-gpios = <&tlmm 120 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&cam_uw_mclk &cam_uw_reset>;
+		pinctrl-names = "default";
+		lens-focus = <&cam_uw_lens>;
+		orientation = <1>;
+		rotation = <270>;
+
+		port {
+			cam_uw_out: endpoint {
+				bus-type = <4>;
+				data-lanes = <0 1 2 3>;
+				link-frequencies = /bits/ 64 <714000000 357000000>;
+				remote-endpoint = <&camss_csiphy1_in>;
+			};
+		};
+	};
+
+	cam_uw_lens: camera-lens@c {
+		compatible = "dongwoon,dw9768";
+		reg = <0x0c>;
+		vin-supply = <&vreg_cam_dovdd>;
+		vdd-supply = <&vreg_cam_uw_af>;
+		dongwoon,aac-mode = <2>;
+		dongwoon,aac-timing = <0x7e>;
+		dongwoon,clock-presc = <0>;
+	};
+
+	eeprom@50 {
+		compatible = "giantec,gt24p64b", "atmel,24c64";
+		reg = <0x50>;
+		vcc-supply = <&vreg_cam_dovdd>;
+		pagesize = <32>;
+		read-only;
+	};
 };
 
 &cci1_i2c1 {
-	/* ov32b@20 (Front camera) */
+	cam_front: camera@10 {
+		compatible = "ovti,ov32b40";
+		reg = <0x10>;
+		clocks = <&camcc CAM_CC_MCLK4_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK4_CLK>;
+		assigned-clock-rates = <24000000>;
+		avdd-supply = <&vcam_f_avdd_2p8>;
+		dvdd-supply = <&vreg_cam_front_dvdd>;
+		dovdd-supply = <&vreg_cam_dovdd>;
+		reset-gpios = <&tlmm 108 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&cam_front_mclk &cam_front_reset>;
+		pinctrl-names = "default";
+		orientation = <0>;
+		rotation = <90>;
+
+		port {
+			cam_front_out: endpoint {
+				bus-type = <4>;
+				data-lanes = <0 1 2 3>;
+				link-frequencies = /bits/ 64 <425000000 850000000>;
+				remote-endpoint = <&camss_csiphy3_in>;
+			};
+		};
+	};
+
+	eeprom@51 {
+		compatible = "giantec,gt24p64e", "atmel,24c64";
+		reg = <0x51>;
+		vcc-supply = <&vreg_cam_dovdd>;
+		pagesize = <32>;
+		read-only;
+	};
 };
 
 &gpi_dma0 {
@@ -834,15 +1121,60 @@
 };
 
 &gpu_zap_shader {
-	firmware-name = "qcom/sm8475/motorola/bronco/a730_zap.mbn";
+	firmware-name = "qcom/sm8475/motorola/bronco/a730_zap.mdt";
 };
 
 &i2c5 {
 	status = "okay";
 	clock-frequency = <400000>;
 
-	/* wl2864c@29 (Camera LDO) */
+	/* Camera supplies. Each output is fixed to the voltage the vendor uses. */
+	cam_pmic: regulator@29 {
+		compatible = "willsemi,wl2864c";
+		reg = <0x29>;
+		vin1-supply = <&vreg_s12b_1p25>;
+		vin2-supply = <&vreg_bob>;
 
+		regulators {
+			vreg_cam_front_dvdd: ldo1 {
+				regulator-name = "vreg_cam_front_dvdd";
+				regulator-min-microvolt = <1100000>;
+				regulator-max-microvolt = <1100000>;
+			};
+
+			vreg_cam_uw_dvdd: ldo2 {
+				regulator-name = "vreg_cam_uw_dvdd";
+				regulator-min-microvolt = <1100000>;
+				regulator-max-microvolt = <1100000>;
+			};
+
+			/* Depth and ultrawide analog supply */
+			vreg_cam_main_af: ldo3 {
+				regulator-name = "vreg_cam_main_af";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+			};
+
+			vreg_cam_uw_af: ldo4 {
+				regulator-name = "vreg_cam_uw_af";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+			};
+
+			vreg_cam_avdd: ldo6 {
+				regulator-name = "vreg_cam_avdd";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+			};
+
+			/* I/O supply of all four cameras */
+			vreg_cam_dovdd: ldo7 {
+				regulator-name = "vreg_cam_dovdd";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+			};
+		};
+	};
 	ps5169@30 {
 		compatible = "parade,ps5169";
 		reg = <0x30>;
@@ -893,13 +1225,16 @@
 		};
 	};
 
-	ptn3222@4f {
+	eusb2_repeater: ptn3222@4f {
 		compatible = "nxp,ptn3222";
 		reg = <0x4f>;
 		#phy-cells = <0>;
 		vdd3v3-supply = <&vreg_l2b_3p07>;
 		vdd1v8-supply = <&vreg_s10b_1p8>;
-		reset-gpios = <&pm8350c_gpios 7 GPIO_ACTIVE_HIGH>;
+		/*
+		 * Its reset is PM8350C GPIO 7. The polarity is not known for certain, so the pin
+		 * is left as the bootloader sets it.
+		 */
 	};
 };
 
@@ -914,21 +1249,23 @@
 		enable-gpios = <&tlmm 34 GPIO_ACTIVE_HIGH>;
 		interrupt-parent = <&tlmm>;
 		interrupts = <46 IRQ_TYPE_LEVEL_HIGH>;
+		pinctrl-0 = <&nfc_int>;
+		pinctrl-names = "default";
 	};
 };
 
-&i2c14 {
-	status = "okay";
-	clock-frequency = <400000>;
-
-	/* sx9375@2c (SAR Sensor) */
-};
+/* TODO: i2c14 has the SAR sensor sx9375@2c */
 
 &ipa {
 	status = "okay";
 	memory-region = <&ipa_fw_mem>;
 	firmware-name = "qcom/sm8475/motorola/bronco/ipa_fws.mbn";
 	qcom,gsi-loader = "self";
+};
+
+&iris {
+	status = "okay";
+	firmware-name = "qcom/sm8475/motorola/bronco/vpu20_4v.mbn";
 };
 
 &ipa_fw_mem {
@@ -939,8 +1276,9 @@
 	status = "okay";
 };
 
+/* TODO: DisplayPort over USB-C is not tested */
 &mdss_dp0 {
-	status = "okay";
+	status = "disabled";
 };
 
 &mdss_dp0_out {
@@ -951,7 +1289,7 @@
 	status = "okay";
 	vdda-supply = <&vreg_l10c_1p2>;
 
-	panel@0 {
+	panel: panel@0 {
 		compatible = "motorola,bronco-tianma-v2-nt37703", "novatek,nt37703";
 		reg = <0>;
 
@@ -985,6 +1323,8 @@
 
 &pcie0 {
 	status = "okay";
+	/* The vendor limits the Wi-Fi link to Gen2: Gen3 does not always start */
+	max-link-speed = <2>;
 };
 
 &pcie0_phy {
@@ -994,6 +1334,9 @@
 };
 
 &pcieport0 {
+	/* The vendor keeps the link out of this state too; the deeper ones save more */
+	aspm-no-l0s;
+
 	wifi@0 {
 		compatible = "pci17cb,1103";
 		reg = <0x10000 0x0 0x0 0x0 0x0>;
@@ -1013,6 +1356,75 @@
 &pm8350_temp_alarm {
 	io-channels = <&pmk8350_vadc PM8350_ADC7_DIE_TEMP(1)>;
 	io-channel-names = "thermal";
+};
+
+&pm8350b {
+	/* Voltages, period and waveforms are those of the vendor device tree */
+	haptics@f000 {
+		compatible = "qcom,pm8350b-haptics";
+		reg = <0xf000>, <0xf100>, <0xf200>;
+		qcom,vmax-mv = <2800>;
+		qcom,lra-period-us = <4255>;
+		/* High while the phone lies on a table; the vibration is weaker then */
+		tabletop-gpios = <&tlmm 73 GPIO_ACTIVE_HIGH>;
+		tabletop-gain = <0x3600>;
+
+		/* Click */
+		waveform-0 {
+			qcom,effect-id = <0>;
+			qcom,wf-vmax-mv = <8000>;
+			qcom,wf-pattern-data = <0xff 0 0>, <0xff 0 0>;
+			qcom,wf-brake-pattern = /bits/ 8 <0xff 0xff 0xff 0x6f 0x1f>;
+		};
+
+		/* Double click */
+		waveform-1 {
+			qcom,effect-id = <1>;
+			qcom,wf-vmax-mv = <8000>;
+			qcom,wf-pattern-data = <0xff 0 0>, <0xff 0 0>, <0xff 1 0>;
+			qcom,wf-brake-pattern = /bits/ 8 <0xff 0xff 0xff 0xbf 0x6f 0x1f>;
+		};
+
+		/* Tick */
+		waveform-2 {
+			qcom,effect-id = <2>;
+			qcom,wf-vmax-mv = <8000>;
+			qcom,wf-pattern-data = <0xff 0 0>, <0xff 1 0>;
+			qcom,wf-brake-pattern = /bits/ 8 <0xff 0xff 0x8f 0x3f>;
+		};
+
+		/* Thud */
+		waveform-3 {
+			qcom,effect-id = <3>;
+			qcom,wf-vmax-mv = <6000>;
+			qcom,wf-pattern-data = <0xff 0 0>, <0xff 0 0>;
+			qcom,wf-brake-pattern = /bits/ 8 <0xff 0xff 0xff 0x6f 0x1f>;
+		};
+
+		/* Pop */
+		waveform-4 {
+			qcom,effect-id = <4>;
+			qcom,wf-vmax-mv = <6000>;
+			qcom,wf-pattern-data = <0xff 0 0>, <0xff 1 0>;
+			qcom,wf-brake-pattern = /bits/ 8 <0xff 0xff 0x8f 0x3f>;
+		};
+
+		/* Heavy click */
+		waveform-5 {
+			qcom,effect-id = <5>;
+			qcom,wf-vmax-mv = <8000>;
+			qcom,wf-pattern-data = <0xff 0 0>, <0xff 0 0>, <0xff 0 0>;
+			qcom,wf-brake-pattern = /bits/ 8 <0xff 0xff 0xff 0xff 0x9f 0x3f>;
+		};
+
+		/* Texture tick */
+		waveform-21 {
+			qcom,effect-id = <21>;
+			qcom,wf-vmax-mv = <8000>;
+			qcom,wf-pattern-data = <0xff 0 0>;
+			qcom,wf-brake-pattern = /bits/ 8 <0xff 0x9f 0x3f>;
+		};
+	};
 };
 
 &pm8350b_temp_alarm {
@@ -1050,42 +1462,42 @@
 		qcom,hw-settle-time-us = <200>;
 	};
 
-	cam-flash-therm@2 {
+	schg-therm@2 {
 		reg = <2>;
 		io-channels = <&pmk8350_vadc PM8350_ADC7_AMUX_THM2_100K_PU(1)>;
 		qcom,ratiometric;
 		qcom,hw-settle-time-us = <200>;
 	};
 
-	hot-pocket-therm@3 {
+	chg-therm@3 {
 		reg = <3>;
 		io-channels = <&pmk8350_vadc PM8350_ADC7_AMUX_THM3_100K_PU(1)>;
 		qcom,ratiometric;
 		qcom,hw-settle-time-us = <200>;
 	};
 
-	wide-rfc-therm@4 {
+	conn-therm@4 {
 		reg = <4>;
 		io-channels = <&pmk8350_vadc PM8350_ADC7_AMUX_THM4_100K_PU(1)>;
 		qcom,ratiometric;
 		qcom,hw-settle-time-us = <200>;
 	};
 
-	rear-tof-therm@5 {
+	cam-therm@5 {
 		reg = <5>;
 		io-channels = <&pmk8350_vadc PM8350_ADC7_AMUX_THM5_100K_PU(1)>;
 		qcom,ratiometric;
 		qcom,hw-settle-time-us = <200>;
 	};
 
-	usb-conn-therm@6 {
+	quiet-therm@6 {
 		reg = <6>;
 		io-channels = <&pmk8350_vadc PM8350B_ADC7_AMUX_THM4_100K_PU>;
 		qcom,ratiometric;
 		qcom,hw-settle-time-us = <200>;
 	};
 
-	wl-chg-therm@7 {
+	wchg-therm@7 {
 		reg = <7>;
 		io-channels = <&pmk8350_vadc PM8350B_ADC7_GPIO2_100K_PU>;
 		qcom,ratiometric;
@@ -1122,7 +1534,7 @@
 
 	channel@145 {
 		reg = <PM8350_ADC7_AMUX_THM2_100K_PU(1)>;
-		label = "pm8350_cam_flash_therm";
+		label = "pm8350_schg_therm";
 		qcom,ratiometric;
 		qcom,hw-settle-time = <200>;
 		qcom,pre-scaling = <1 1>;
@@ -1130,7 +1542,7 @@
 
 	channel@146 {
 		reg = <PM8350_ADC7_AMUX_THM3_100K_PU(1)>;
-		label = "pm8350_hot_pocket_therm";
+		label = "pm8350_chg_therm";
 		qcom,ratiometric;
 		qcom,hw-settle-time = <200>;
 		qcom,pre-scaling = <1 1>;
@@ -1138,7 +1550,7 @@
 
 	channel@147 {
 		reg = <PM8350_ADC7_AMUX_THM4_100K_PU(1)>;
-		label = "pm8350_wide_rfc_therm";
+		label = "pm8350_conn_therm";
 		qcom,ratiometric;
 		qcom,hw-settle-time = <200>;
 		qcom,pre-scaling = <1 1>;
@@ -1146,7 +1558,7 @@
 
 	channel@148 {
 		reg = <PM8350_ADC7_AMUX_THM5_100K_PU(1)>;
-		label = "pm8350_rear_tof_therm";
+		label = "pm8350_cam_therm";
 		qcom,ratiometric;
 		qcom,hw-settle-time = <200>;
 		qcom,pre-scaling = <1 1>;
@@ -1160,7 +1572,7 @@
 
 	channel@347 {
 		reg = <PM8350B_ADC7_AMUX_THM4_100K_PU>;
-		label = "pm8350b_usb_conn_therm";
+		label = "pm8350b_quiet_therm";
 		qcom,ratiometric;
 		qcom,hw-settle-time = <200>;
 		qcom,pre-scaling = <1 1>;
@@ -1168,7 +1580,7 @@
 
 	channel@34b {
 		reg = <PM8350B_ADC7_GPIO2_100K_PU>;
-		label = "pm8350b_wl_chg_therm";
+		label = "pm8350b_wchg_therm";
 		qcom,ratiometric;
 		qcom,hw-settle-time = <200>;
 		qcom,pre-scaling = <1 1>;
@@ -1214,7 +1626,7 @@
 
 &remoteproc_cdsp {
 	status = "okay";
-	firmware-name = "qcom/sm8475/motorola/bronco/cdsp.mbn";
+	firmware-name = "qcom/sm8475/motorola/bronco/cdsp.mdt";
 };
 
 &remoteproc_mpss {
@@ -1224,23 +1636,26 @@
 
 &remoteproc_slpi {
 	status = "okay";
-	firmware-name = "qcom/sm8475/motorola/bronco/slpi.mbn";
+	firmware-name = "qcom/sm8475/motorola/bronco/slpi.mdt";
 };
 
 &sound {
-	compatible = "qcom,sm8475-sndcard", "qcom,sm8450-sndcard";
+	/*
+	 * Not "qcom,sm8475-sndcard": the driver starts headset detection for that one, which
+	 * does not work on this phone yet.
+	 */
+	compatible = "motorola,bronco-sndcard";
 	model = "motorola-bronco";
-	/* TODO: Check the following audio route: TX SWR_INPUT1 -> ADC2_OUTPUT (common in SM8450 and SM8550 HDKs device trees, but not specified in downstream FDT) */
 	audio-routing = "SpkrLeft IN", "WSA_SPK1 OUT",
 			"SpkrRight IN", "WSA_SPK2 OUT",
-			"IN1_HPHL", "HPHL_OUT",
-			"IN2_HPHR", "HPHR_OUT",
 			"AMIC1", "MIC BIAS1",
-			"AMIC2", "MIC BIAS2",
 			"AMIC5", "MIC BIAS4",
 			"TX SWR_INPUT0", "ADC1_OUTPUT",
-			"TX SWR_INPUT1", "ADC2_OUTPUT",
-			"TX SWR_INPUT1", "ADC4_OUTPUT";
+			"TX SWR_INPUT1", "ADC4_OUTPUT",
+			"IN1_HPHL", "HPHL_OUT",
+			"IN2_HPHR", "HPHR_OUT",
+			"AMIC2", "MIC BIAS2",
+			"TX SWR_INPUT1", "ADC2_OUTPUT";
 
 	wcd-playback-dai-link {
 		link-name = "WCD Playback";
@@ -1282,7 +1697,9 @@
 		};
 
 		codec {
-			sound-dai = <&wsa8830_l>, <&wsa8835_r>, <&swr0 0>, <&wsamacro 0>;
+			/* The second half is the measured voltage and current, for the speaker protection */
+			sound-dai = <&wsa8830_l 0>, <&wsa8835_r 0>, <&swr0 0>, <&wsamacro 0>,
+				    <&wsa8830_l 1>, <&wsa8835_r 1>, <&swr0 6>, <&wsamacro 2>;
 		};
 
 		platform {
@@ -1290,21 +1707,6 @@
 		};
 	};
 
-	dp-dai-link {
-		link-name = "DisplayPort Playback";
-
-		cpu {
-			sound-dai = <&q6apmbedai DISPLAY_PORT_RX_0>;
-		};
-
-		codec {
-			sound-dai = <&mdss_dp0>;
-		};
-
-		platform {
-			sound-dai = <&q6apm>;
-		};
-	};
 };
 
 &spi4 {
@@ -1315,13 +1717,15 @@
 		compatible = "goodix,gt9916";
 		reg = <0>;
 		interrupt-parent = <&tlmm>;
-		interrupts = <21 IRQ_TYPE_EDGE_BOTH>;
+		interrupts = <21 IRQ_TYPE_EDGE_FALLING>;
 		reset-gpios = <&tlmm 20 GPIO_ACTIVE_LOW>;
 		avdd-supply = <&vreg_l11c_3p3>;
 		vddio-supply = <&vreg_l2c_1p8>;
 		spi-max-frequency = <1000000>;
 		touchscreen-size-x = <17280>;
 		touchscreen-size-y = <38400>;
+		/* Tells the driver when the screen is off, for double tap to wake */
+		panel = <&panel>;
 	};
 };
 
@@ -1333,7 +1737,7 @@
 		reg = <0 1>;
 		vdd-supply = <&vreg_s10b_1p8>;
 		#thermal-sensor-cells = <0>;
-		#sound-dai-cells = <0>;
+		#sound-dai-cells = <1>;
 		powerdown-gpios = <&tlmm 1 GPIO_ACTIVE_LOW>;
 		sound-name-prefix = "SpkrLeft";
 		/*
@@ -1350,7 +1754,7 @@
 		reg = <0 2>;
 		vdd-supply = <&vreg_s10b_1p8>;
 		#thermal-sensor-cells = <0>;
-		#sound-dai-cells = <0>;
+		#sound-dai-cells = <1>;
 		powerdown-gpios = <&tlmm 87 GPIO_ACTIVE_LOW>;
 		sound-name-prefix = "SpkrRight";
 		/*
@@ -1416,10 +1820,112 @@
 		drive-strength = <2>;
 		bias-disable;
 	};
-};
 
-&uart7 {
-	status = "okay";
+	cam_main_dvdd_en: cam-main-dvdd-en-state {
+		pins = "gpio11";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	cam_front_avdd_en: cam-front-avdd-en-state {
+		pins = "gpio10";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	cam_main_avdd_en: cam-main-avdd-en-state {
+		pins = "gpio68";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	cam_main_mclk: cam-main-mclk-state {
+		pins = "gpio102";
+		function = "cam_mclk";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	cam_uw_mclk: cam-uw-mclk-state {
+		pins = "gpio103";
+		function = "cam_mclk";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	cam_front_mclk: cam-front-mclk-state {
+		pins = "gpio104";
+		function = "cam_mclk";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	cam_main_reset: cam-main-reset-state {
+		pins = "gpio117";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_uw_reset: cam-uw-reset-state {
+		pins = "gpio120";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_front_reset: cam-front-reset-state {
+		pins = "gpio108";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_mclk1_default: cam-mclk1-default-state {
+		pins = "gpio101";
+		function = "cam_mclk";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	cam_depth_reset: cam-depth-reset-state {
+		pins = "gpio24";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	fingerprint_reset: fingerprint-reset-state {
+		pins = "gpio42";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	nfc_int: nfc-int-state {
+		pins = "gpio46";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	/* No level here: the power sequencer drives the pin */
+	wlan_en_active: wlan-en-active-state {
+		pins = "gpio80";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-pull-up;
+	};
+
+	wlan_en_sleep: wlan-en-sleep-state {
+		pins = "gpio80";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
 };
 
 &uart20 {
@@ -1467,6 +1973,13 @@
 	/* FIXME: Removing these quirks causes random dropouts. This shouldn't happen. */
 	// /delete-property/ snps,dis-u1-entry-quirk;
 	// /delete-property/ snps,dis-u2-entry-quirk;
+
+	/*
+	 * TODO: host mode. With the role switch, every message about the cable restarts the
+	 * device side and drops the gadget that user space set up.
+	 */
+	dr_mode = "peripheral";
+	/delete-property/ usb-role-switch;
 };
 
 &usb_1_dwc3_hs {
@@ -1475,6 +1988,7 @@
 
 &usb_1_hsphy {
 	status = "okay";
+	phys = <&eusb2_repeater>;
 	vdd-supply = <&vreg_l5b_0p88>;
 	vdda12-supply = <&vreg_l10c_1p2>;
 };
@@ -1487,6 +2001,11 @@
 
 &usb_1_qmpphy_out {
 	remote-endpoint = <&ps5169_ss_in>;
+};
+
+/* There is no second speaker bus */
+&wsa2macro {
+	status = "disabled";
 };
 
 /* VA is not used, but it's still a clock provider that requires a valid sample rate to be provided. */
