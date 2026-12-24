@@ -4,6 +4,7 @@
  */
 
 #include "drm/drm_bridge_connector.h"
+#include "drm/drm_panel.h"
 
 #include "msm_kms.h"
 #include "dsi.h"
@@ -384,6 +385,18 @@ disable_phy:
 	dsi_mgr_phy_disable(id);
 }
 
+static void dsi_mgr_panel_mode_set(struct msm_dsi *msm_dsi, const struct drm_display_mode *mode)
+{
+	int ret;
+
+	if (!msm_dsi->next_bridge)
+		return;
+
+	ret = drm_panel_bridge_mode_set(msm_dsi->next_bridge, mode);
+	if (ret && ret != -EOPNOTSUPP)
+		dev_err(&msm_dsi->pdev->dev, "Panel mode set failed: %d\n", ret);
+}
+
 static void dsi_mgr_bridge_mode_set(struct drm_bridge *bridge,
 		const struct drm_display_mode *mode,
 		const struct drm_display_mode *adjusted_mode)
@@ -402,6 +415,66 @@ static void dsi_mgr_bridge_mode_set(struct drm_bridge *bridge,
 	msm_dsi_host_set_display_mode(host, adjusted_mode);
 	if (is_bonded_dsi && other_dsi)
 		msm_dsi_host_set_display_mode(other_dsi->host, adjusted_mode);
+
+	dsi_mgr_panel_mode_set(msm_dsi, adjusted_mode);
+}
+
+/**
+ * msm_dsi_can_update_vfp - can the refresh rate be changed without a modeset
+ * @msm_dsi: DSI controller
+ *
+ * True if the controller can take over a new vertical front porch while it is
+ * sending video, and the panel can follow.
+ */
+bool msm_dsi_can_update_vfp(struct msm_dsi *msm_dsi)
+{
+	return msm_dsi && !IS_BONDED_DSI() && msm_dsi->next_bridge &&
+	       msm_dsi_host_can_update_vfp(msm_dsi->host) &&
+	       drm_panel_bridge_has_mode_set(msm_dsi->next_bridge);
+}
+
+/**
+ * msm_dsi_prepare_vfp_update - announce a new vertical front porch
+ * @msm_dsi: DSI controller
+ * @mode: new mode, equal to the current one except for the front porch
+ */
+void msm_dsi_prepare_vfp_update(struct msm_dsi *msm_dsi, const struct drm_display_mode *mode)
+{
+	msm_dsi_host_set_display_mode(msm_dsi->host, mode);
+}
+
+/**
+ * msm_dsi_update_vfp - use the announced front porch from the next frame on
+ * @msm_dsi: DSI controller
+ *
+ * The display controller must change its timing at the same frame. Can be
+ * called in atomic context.
+ */
+void msm_dsi_update_vfp(struct msm_dsi *msm_dsi)
+{
+	msm_dsi_host_update_vfp(msm_dsi->host);
+}
+
+/**
+ * msm_dsi_update_vfp_panel - select the panel settings for the new front porch
+ * @msm_dsi: DSI controller
+ * @mode: new mode
+ *
+ * Call it right after msm_dsi_update_vfp(), so that the command reaches the
+ * panel before the first frame with the new front porch.
+ */
+void msm_dsi_update_vfp_panel(struct msm_dsi *msm_dsi, const struct drm_display_mode *mode)
+{
+	dsi_mgr_panel_mode_set(msm_dsi, mode);
+}
+
+/**
+ * msm_dsi_finish_vfp_update - clean up after the new front porch is in use
+ * @msm_dsi: DSI controller
+ */
+void msm_dsi_finish_vfp_update(struct msm_dsi *msm_dsi)
+{
+	msm_dsi_host_finish_vfp_update(msm_dsi->host);
 }
 
 static enum drm_mode_status dsi_mgr_bridge_mode_valid(struct drm_bridge *bridge,

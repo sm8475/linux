@@ -5,6 +5,8 @@
  */
 
 #include <drm/drm_atomic_uapi.h>
+#include <drm/drm_blend.h>
+#include <drm/drm_self_refresh_helper.h>
 #include <drm/drm_vblank.h>
 
 #include "msm_atomic_trace.h"
@@ -186,6 +188,7 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
+	unsigned int forced_mask = 0;
 	struct drm_crtc *crtc;
 	int i, ret = 0;
 
@@ -207,7 +210,37 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
 	if (ret)
 		return ret;
 
-	return drm_atomic_helper_check(dev, state);
+	if (!kms || !kms->funcs || !kms->funcs->check_seamless)
+		return drm_atomic_helper_check(dev, state);
+
+	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
+		if (drm_atomic_crtc_needs_modeset(new_crtc_state))
+			forced_mask |= drm_crtc_mask(crtc);
+	}
+
+	/* The steps of drm_atomic_helper_check(), with one more in between. */
+	ret = drm_atomic_helper_check_modeset(dev, state);
+	if (ret)
+		return ret;
+
+	kms->funcs->check_seamless(kms, state, forced_mask);
+
+	if (dev->mode_config.normalize_zpos) {
+		ret = drm_atomic_normalize_zpos(dev, state);
+		if (ret)
+			return ret;
+	}
+
+	ret = drm_atomic_helper_check_planes(dev, state);
+	if (ret)
+		return ret;
+
+	if (state->legacy_cursor_update)
+		state->async_update = !drm_atomic_helper_async_check(dev, state);
+
+	drm_self_refresh_helper_alter_state(state);
+
+	return 0;
 }
 
 void msm_atomic_commit_tail(struct drm_atomic_commit *state)

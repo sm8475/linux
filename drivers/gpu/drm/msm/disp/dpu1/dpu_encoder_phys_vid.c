@@ -254,32 +254,17 @@ static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 }
 
-static void dpu_encoder_phys_vid_setup_timing_engine(
-		struct dpu_encoder_phys *phys_enc)
+static void dpu_encoder_phys_vid_get_timing_params(
+		struct dpu_encoder_phys *phys_enc,
+		struct dpu_hw_intf_timing_params *timing_params)
 {
 	struct drm_display_mode mode;
-	struct dpu_hw_intf_timing_params timing_params = { 0 };
-	const struct msm_format *fmt = NULL;
-	u32 fmt_fourcc;
-	unsigned long lock_flags;
-	struct dpu_hw_intf_cfg intf_cfg = { 0 };
+	u32 fmt_fourcc = dpu_encoder_get_drm_fmt(phys_enc);
 
 	drm_mode_init(&mode, &phys_enc->cached_mode);
 
-	if (!phys_enc->hw_ctl->ops.setup_intf_cfg) {
-		DPU_ERROR("invalid encoder %d\n", phys_enc != NULL);
-		return;
-	}
-
-	if (!phys_enc->hw_intf->ops.setup_timing_gen) {
-		DPU_ERROR("timing engine setup is not supported\n");
-		return;
-	}
-
 	DPU_DEBUG_VIDENC(phys_enc, "enabling mode:\n");
 	drm_mode_debug_printmodeline(&mode);
-
-	fmt_fourcc = dpu_encoder_get_drm_fmt(phys_enc);
 
 	if (phys_enc->split_role != ENC_ROLE_SOLO || fmt_fourcc == DRM_FORMAT_YUV420) {
 		mode.hdisplay >>= 1;
@@ -296,8 +281,31 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 			mode.hskew);
 	}
 
-	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
+	drm_mode_to_intf_timing_params(phys_enc, &mode, timing_params);
+}
 
+static void dpu_encoder_phys_vid_setup_timing_engine(
+		struct dpu_encoder_phys *phys_enc)
+{
+	struct dpu_hw_intf_timing_params timing_params = { 0 };
+	const struct msm_format *fmt = NULL;
+	u32 fmt_fourcc;
+	unsigned long lock_flags;
+	struct dpu_hw_intf_cfg intf_cfg = { 0 };
+
+	if (!phys_enc->hw_ctl->ops.setup_intf_cfg) {
+		DPU_ERROR("invalid encoder %d\n", phys_enc != NULL);
+		return;
+	}
+
+	if (!phys_enc->hw_intf->ops.setup_timing_gen) {
+		DPU_ERROR("timing engine setup is not supported\n");
+		return;
+	}
+
+	dpu_encoder_phys_vid_get_timing_params(phys_enc, &timing_params);
+
+	fmt_fourcc = dpu_encoder_get_drm_fmt(phys_enc);
 	fmt = mdp_get_format(&phys_enc->dpu_kms->base, fmt_fourcc, 0);
 	DPU_DEBUG_VIDENC(phys_enc, "fmt_fourcc 0x%X\n", fmt_fourcc);
 
@@ -330,6 +338,28 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 
 	programmable_fetch_config(phys_enc, &timing_params);
+}
+
+/* The registers are double buffered, the next flush makes them effective. */
+static void dpu_encoder_phys_vid_update_vfp(struct dpu_encoder_phys *phys_enc,
+					    const struct drm_display_mode *mode)
+{
+	struct dpu_hw_intf_timing_params timing_params = { 0 };
+	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
+	const struct msm_format *fmt;
+	unsigned long lock_flags;
+
+	phys_enc->cached_mode = *mode;
+	dpu_encoder_phys_vid_get_timing_params(phys_enc, &timing_params);
+	fmt = mdp_get_format(&phys_enc->dpu_kms->base, dpu_encoder_get_drm_fmt(phys_enc), 0);
+
+	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+	phys_enc->hw_intf->ops.setup_timing_gen(phys_enc->hw_intf, &timing_params, fmt);
+	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+
+	programmable_fetch_config(phys_enc, &timing_params);
+
+	ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
 }
 
 static void dpu_encoder_phys_vid_vblank_irq(void *arg)
@@ -752,6 +782,7 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 	ops->needs_single_flush = dpu_encoder_phys_vid_needs_single_flush;
 	ops->get_line_count = dpu_encoder_phys_vid_get_line_count;
 	ops->get_frame_count = dpu_encoder_phys_vid_get_frame_count;
+	ops->update_vfp = dpu_encoder_phys_vid_update_vfp;
 }
 
 /**

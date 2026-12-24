@@ -204,6 +204,7 @@ struct dpu_crtc {
  * @hw_ctls       : List of active ctl paths
  * @crc_source    : CRC source
  * @crc_frame_skip_count: Number of frames skipped before getting CRC
+ * @vfp_update: This commit changes the vertical front porch without a modeset
  */
 struct dpu_crtc_state {
 	struct drm_crtc_state base;
@@ -225,6 +226,8 @@ struct dpu_crtc_state {
 
 	enum dpu_crtc_crc_source crc_source;
 	int crc_frame_skip_count;
+
+	bool vfp_update;
 };
 
 #define to_dpu_crtc_state(x) \
@@ -241,6 +244,9 @@ static inline int dpu_crtc_frame_pending(struct drm_crtc *crtc)
 
 int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 				struct drm_crtc_state *new_crtc_state);
+
+void dpu_crtc_check_vfp_update(struct drm_crtc_state *old_crtc_state,
+			       struct drm_crtc_state *new_crtc_state);
 
 int dpu_crtc_vblank(struct drm_crtc *crtc, bool en);
 

@@ -69,6 +69,19 @@ struct msm_kms_funcs {
 	int (*check_mode_changed)(struct msm_kms *kms, struct drm_atomic_commit *state);
 
 	/**
+	 * @check_seamless:
+	 *
+	 * Called when the CRTC states know if a modeset is needed, and before
+	 * the planes are checked. Clears mode_changed of the CRTCs that can
+	 * change to their new mode while they stay on. @forced_mask has the
+	 * CRTCs that need a modeset for another reason than a new mode.
+	 *
+	 * This function is optional.
+	 */
+	void (*check_seamless)(struct msm_kms *kms, struct drm_atomic_commit *state,
+			       unsigned int forced_mask);
+
+	/**
 	 * Prepare for atomic commit.  This is called after any previous
 	 * (async or otherwise) commit has completed.
 	 */

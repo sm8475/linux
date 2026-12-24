@@ -14,6 +14,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_flip_work.h>
 #include <drm/drm_framebuffer.h>
@@ -41,8 +42,13 @@
 /* timeout in ms waiting for frame done */
 #define DPU_CRTC_FRAME_DONE_TIMEOUT_MS	60
 
-#define	CONVERT_S3_15(val) \
-	(((((u64)val) & ~BIT_ULL(63)) >> 17) & GENMASK_ULL(17, 0))
+/*
+ * PCC coefficients are 18-bit two's complement S3.15, while the CTM property is
+ * S31.32 sign-magnitude. Dropping the sign brightens the image for any matrix
+ * with negative entries, such as a saturation boost.
+ */
+#define CONVERT_S3_15(val) \
+	((u32)drm_color_ctm_s31_32_to_qm_n(val, 3, 15) & GENMASK(17, 0))
 
 static struct dpu_kms *_dpu_crtc_get_kms(struct drm_crtc *crtc)
 {
@@ -753,7 +759,13 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
  */
 void dpu_crtc_complete_commit(struct drm_crtc *crtc)
 {
+	struct drm_encoder *encoder;
+
 	trace_dpu_crtc_complete_commit(DRMID(crtc));
+
+	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask)
+		dpu_encoder_finish_vfp_update(encoder);
+
 	dpu_core_perf_crtc_update(crtc, 0);
 	_dpu_crtc_complete_flip(crtc);
 }
@@ -802,16 +814,17 @@ static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
 	if (!ctm)
 		return;
 
+	/* One PCC plane per output component, so one CTM row each. */
 	cfg->r.r = CONVERT_S3_15(ctm->matrix[0]);
-	cfg->g.r = CONVERT_S3_15(ctm->matrix[1]);
-	cfg->b.r = CONVERT_S3_15(ctm->matrix[2]);
+	cfg->r.g = CONVERT_S3_15(ctm->matrix[1]);
+	cfg->r.b = CONVERT_S3_15(ctm->matrix[2]);
 
-	cfg->r.g = CONVERT_S3_15(ctm->matrix[3]);
+	cfg->g.r = CONVERT_S3_15(ctm->matrix[3]);
 	cfg->g.g = CONVERT_S3_15(ctm->matrix[4]);
-	cfg->b.g = CONVERT_S3_15(ctm->matrix[5]);
+	cfg->g.b = CONVERT_S3_15(ctm->matrix[5]);
 
-	cfg->r.b = CONVERT_S3_15(ctm->matrix[6]);
-	cfg->g.b = CONVERT_S3_15(ctm->matrix[7]);
+	cfg->b.r = CONVERT_S3_15(ctm->matrix[6]);
+	cfg->b.g = CONVERT_S3_15(ctm->matrix[7]);
 	cfg->b.b = CONVERT_S3_15(ctm->matrix[8]);
 }
 
@@ -1086,6 +1099,7 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	bool vfp_update = false;
 
 	/*
 	 * If no mixers has been allocated in dpu_crtc_atomic_check(),
@@ -1117,6 +1131,15 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 				crtc->state->encoder_mask)
 			dpu_encoder_prepare_for_kickoff(encoder);
 
+		if (cstate->vfp_update) {
+			drm_for_each_encoder_mask(encoder, crtc->dev,
+					crtc->state->encoder_mask)
+				dpu_encoder_prepare_vfp_update(encoder,
+						&crtc->state->adjusted_mode);
+			cstate->vfp_update = false;
+			vfp_update = true;
+		}
+
 		dpu_vbif_clear_errors(dpu_kms);
 
 		drm_for_each_encoder_mask(encoder, crtc->dev,
@@ -1135,6 +1158,13 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 	dpu_crtc->play_count++;
 
 	reinit_completion(&dpu_crtc->frame_done_comp);
+
+	if (vfp_update) {
+		drm_for_each_encoder_mask(encoder, crtc->dev,
+				crtc->state->encoder_mask)
+			dpu_encoder_update_vfp_panel(encoder,
+					&crtc->state->adjusted_mode);
+	}
 
 end:
 	DPU_ATRACE_END("crtc_commit");
@@ -1169,6 +1199,7 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
+	cstate->vfp_update = false;
 
 	return &cstate->base;
 }
@@ -1517,6 +1548,47 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 		new_crtc_state->mode_changed = true;
 
 	return 0;
+}
+
+/**
+ * dpu_crtc_check_vfp_update - avoid the modeset if only the refresh rate changes
+ * @old_crtc_state: current state
+ * @new_crtc_state: requested state
+ *
+ * If the modes differ only in the length of the vertical front porch, the
+ * timing can be changed between two frames. Clear mode_changed in that case.
+ */
+void dpu_crtc_check_vfp_update(struct drm_crtc_state *old_crtc_state,
+			       struct drm_crtc_state *new_crtc_state)
+{
+	const struct drm_display_mode *old = &old_crtc_state->adjusted_mode;
+	const struct drm_display_mode *new = &new_crtc_state->adjusted_mode;
+	struct drm_display_mode mode;
+	struct drm_encoder *drm_enc;
+	int vfp_diff = new->vsync_start - old->vsync_start;
+
+	if (!new_crtc_state->mode_changed || new_crtc_state->active_changed ||
+	    new_crtc_state->connectors_changed || !new_crtc_state->active ||
+	    !old_crtc_state->active || !vfp_diff ||
+	    old_crtc_state->encoder_mask != new_crtc_state->encoder_mask ||
+	    hweight32(new_crtc_state->encoder_mask) != 1)
+		return;
+
+	drm_mode_init(&mode, old);
+	mode.vsync_start += vfp_diff;
+	mode.vsync_end += vfp_diff;
+	mode.vtotal += vfp_diff;
+	if (!drm_mode_equal(&mode, new))
+		return;
+
+	drm_for_each_encoder_mask(drm_enc, new_crtc_state->crtc->dev,
+				  new_crtc_state->encoder_mask) {
+		if (!dpu_encoder_can_update_vfp(drm_enc))
+			return;
+	}
+
+	new_crtc_state->mode_changed = false;
+	to_dpu_crtc_state(new_crtc_state)->vfp_update = true;
 }
 
 static int dpu_crtc_atomic_check(struct drm_crtc *crtc,

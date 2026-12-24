@@ -63,6 +63,9 @@
 /* timeout in frames waiting for frame done */
 #define DPU_ENCODER_FRAME_DONE_TIMEOUT_FRAMES 5
 
+/* attempts to change the refresh rate, longer than a frame at 60 Hz */
+#define VFP_UPDATE_MAX_TRIES	120
+
 /**
  * enum dpu_enc_rc_events - events for resource control state machine
  * @DPU_ENC_RC_EVENT_KICKOFF:
@@ -170,6 +173,10 @@ enum dpu_enc_rc_states {
  * @idle_timeout:		idle timeout duration in milliseconds
  * @wide_bus_en:		wide bus is enabled on this interface
  * @dsc:			drm_dsc_config pointer, for DSC-enabled encoders
+ * @vfp_update:		a new vertical front porch waits for the kickoff, or for
+ *			the vsync after it
+ * @vfp_update_first_line: first scan line far enough from the last vsync
+ * @vfp_update_last_line: last scan line far enough from the next vsync
  */
 struct dpu_encoder_virt {
 	struct drm_encoder base;
@@ -215,6 +222,10 @@ struct dpu_encoder_virt {
 
 	/* DSC configuration */
 	struct drm_dsc_config *dsc;
+
+	bool vfp_update;
+	int vfp_update_first_line;
+	int vfp_update_last_line;
 };
 
 #define to_dpu_encoder_virt(x) container_of(x, struct dpu_encoder_virt, base)
@@ -538,6 +549,84 @@ int dpu_encoder_get_vsync_count(struct drm_encoder *drm_enc)
 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
 	struct dpu_encoder_phys *phys = dpu_enc ? dpu_enc->cur_master : NULL;
 	return phys ? atomic_read(&phys->vsync_cnt) : 0;
+}
+
+/**
+ * dpu_encoder_can_update_vfp - can the front porch change without a modeset
+ * @drm_enc: encoder
+ */
+bool dpu_encoder_can_update_vfp(struct drm_encoder *drm_enc)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+
+	return dpu_enc->disp_info.intf_type == INTF_DSI &&
+	       dpu_enc->num_phys_encs == 1 &&
+	       dpu_enc->phys_encs[0]->ops.update_vfp &&
+	       msm_dsi_can_update_vfp(priv->kms->dsi[dpu_enc->disp_info.h_tile_instance[0]]);
+}
+
+/**
+ * dpu_encoder_prepare_vfp_update - program a new vertical front porch
+ * @drm_enc: encoder
+ * @mode: new mode, equal to the current one except for the front porch
+ *
+ * The next kickoff makes it effective.
+ */
+void dpu_encoder_prepare_vfp_update(struct drm_encoder *drm_enc,
+				    const struct drm_display_mode *mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	struct dpu_encoder_phys *phys = dpu_enc->phys_encs[0];
+	int lines_per_ms = mode->clock / mode->htotal;
+
+	/*
+	 * Kick off while the picture is being sent, 1 ms away from its start
+	 * and end. The panel command follows at the end of the same picture.
+	 */
+	dpu_enc->vfp_update_first_line = lines_per_ms;
+	dpu_enc->vfp_update_last_line = mode->vdisplay - lines_per_ms;
+
+	msm_dsi_prepare_vfp_update(priv->kms->dsi[dpu_enc->disp_info.h_tile_instance[0]], mode);
+	phys->ops.update_vfp(phys, mode);
+
+	dpu_enc->vfp_update = true;
+}
+
+/**
+ * dpu_encoder_update_vfp_panel - tell the panel about the new front porch
+ * @drm_enc: encoder
+ * @mode: new mode
+ *
+ * Call right after the kickoff. The panel uses its new settings from the next
+ * vsync on, like the display controller.
+ */
+void dpu_encoder_update_vfp_panel(struct drm_encoder *drm_enc,
+				  const struct drm_display_mode *mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+
+	msm_dsi_update_vfp_panel(priv->kms->dsi[dpu_enc->disp_info.h_tile_instance[0]], mode);
+}
+
+/**
+ * dpu_encoder_finish_vfp_update - clean up after the new front porch is in use
+ * @drm_enc: encoder
+ */
+void dpu_encoder_finish_vfp_update(struct drm_encoder *drm_enc)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+
+	if (!dpu_enc->vfp_update)
+		return;
+
+	/* The vsync of the panel follows the one of the display controller. */
+	usleep_range(2000, 2100);
+	msm_dsi_finish_vfp_update(priv->kms->dsi[dpu_enc->disp_info.h_tile_instance[0]]);
+	dpu_enc->vfp_update = false;
 }
 
 /**
@@ -1779,8 +1868,14 @@ static void dpu_encoder_helper_hw_reset(struct dpu_encoder_phys *phys_enc)
  *	use cases that require visibility into multiple physical encoders at
  *	a time.
  * @dpu_enc: Pointer to virtual encoder structure
+ * @force: Do not wait for a good moment to change the refresh rate
+ *
+ * With a new vertical front porch, the interface and the DSI controller have to
+ * change their timing at the same vsync.
+ *
+ * Returns false, with nothing triggered, if a vsync is too close for that.
  */
-static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
+static bool _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc, bool force)
 {
 	struct dpu_hw_ctl *ctl;
 	uint32_t i, pending_flush;
@@ -1790,6 +1885,19 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 
 	/* update pending counts and trigger kickoff ctl flush atomically */
 	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
+
+	if (dpu_enc->vfp_update) {
+		struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
+		int line = dpu_encoder_get_linecount(&dpu_enc->base);
+
+		if (!force && (line < dpu_enc->vfp_update_first_line ||
+			       line > dpu_enc->vfp_update_last_line)) {
+			spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
+			return false;
+		}
+
+		msm_dsi_update_vfp(priv->kms->dsi[dpu_enc->disp_info.h_tile_instance[0]]);
+	}
 
 	/* don't perform flush/start operations for slave encoders */
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
@@ -1826,6 +1934,8 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 	_dpu_encoder_trigger_start(dpu_enc->cur_master);
 
 	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
+
+	return true;
 }
 
 /**
@@ -2153,6 +2263,7 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 {
 	struct dpu_encoder_virt *dpu_enc;
 	struct dpu_encoder_phys *phys;
+	unsigned int tries = 0;
 	unsigned int i;
 
 	DPU_ATRACE_BEGIN("encoder_kickoff");
@@ -2161,7 +2272,11 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 	trace_dpu_enc_kickoff(DRMID(drm_enc));
 
 	/* All phys encs are ready to go, trigger the kickoff */
-	_dpu_encoder_kickoff_phys(dpu_enc);
+	while (!_dpu_encoder_kickoff_phys(dpu_enc, tries == VFP_UPDATE_MAX_TRIES)) {
+		usleep_range(200, 300);
+		if (++tries == VFP_UPDATE_MAX_TRIES)
+			DPU_ERROR_ENC(dpu_enc, "no good moment to change the refresh rate\n");
+	}
 
 	/* allow phys encs to handle any post-kickoff business */
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {

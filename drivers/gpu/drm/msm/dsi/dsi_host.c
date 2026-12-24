@@ -99,6 +99,9 @@ static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
 		DSI_CLK_CTRL_BYTECLK_ON | DSI_CLK_CTRL_ESCCLK_ON | \
 		DSI_CLK_CTRL_FORCE_ON_DYN_AHBM_HCLK)
 
+/* Line of the vertical front porch at which commands are sent */
+#define DSI_CMD_DMA_VFP_LINE	15
+
 struct msm_dsi_host {
 	struct mipi_dsi_host base;
 
@@ -1239,6 +1242,36 @@ static void dsi_wait4video_eng_busy(struct msm_dsi_host *msm_host)
 	}
 }
 
+/*
+ * Let the controller send the next command in the vertical front porch, so that
+ * it never disturbs a picture and the panel uses it from the next frame on.
+ * Returns false if there is no video to wait for, or no hardware support.
+ */
+static bool dsi_schedule_cmd_dma(struct msm_dsi_host *msm_host)
+{
+	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	const struct drm_display_mode *mode = msm_host->mode;
+	u32 line;
+
+	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) ||
+	    cfg_hnd->major != MSM_DSI_VER_MAJOR_6G ||
+	    cfg_hnd->minor < MSM_DSI_6G_VER_MINOR_V2_2_1)
+		return false;
+
+	if (!msm_host->power_on || !msm_host->enabled ||
+	    !(dsi_read(msm_host, REG_DSI_STATUS0) & DSI_STATUS0_VIDEO_MODE_ENGINE_BUSY))
+		return false;
+
+	/* The lines are counted from the start of the vertical sync. */
+	line = mode->vtotal - mode->vsync_start + mode->vdisplay;
+	line += min(DSI_CMD_DMA_VFP_LINE, mode->vsync_start - mode->vdisplay - 1);
+
+	dsi_write(msm_host, REG_DSI_DMA_SCHEDULE_CTRL,
+		  DSI_DMA_SCHEDULE_CTRL_ENABLE | DSI_DMA_SCHEDULE_CTRL_LINE(line));
+
+	return true;
+}
+
 int dsi_tx_buf_alloc_6g(struct msm_dsi_host *msm_host, int size)
 {
 	struct drm_device *dev = msm_host->dev;
@@ -1446,7 +1479,7 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	int ret;
 	uint64_t dma_base;
-	bool triggered;
+	bool scheduled, triggered;
 
 	ret = cfg_hnd->ops->dma_base_get(msm_host, &dma_base);
 	if (ret) {
@@ -1456,7 +1489,9 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 
 	reinit_completion(&msm_host->dma_comp);
 
-	dsi_wait4video_eng_busy(msm_host);
+	scheduled = dsi_schedule_cmd_dma(msm_host);
+	if (!scheduled)
+		dsi_wait4video_eng_busy(msm_host);
 
 	triggered = msm_dsi_manager_cmd_xfer_trigger(
 						msm_host->id, dma_base, len);
@@ -1471,6 +1506,9 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 	} else {
 		ret = len;
 	}
+
+	if (scheduled)
+		dsi_write(msm_host, REG_DSI_DMA_SCHEDULE_CTRL, 0);
 
 	return ret;
 }
@@ -1724,37 +1762,41 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 	msm_host->lanes = dsi->lanes;
 	msm_host->format = dsi->format;
 	msm_host->mode_flags = dsi->mode_flags;
+	msm_host->dsc = NULL;
+	msm_host->dsc_slice_per_pkt = 0;
+
+	if (msm_host->format == MIPI_DSI_FMT_RGB101010 &&
+	    !msm_dsi_host_version_geq(msm_host, MSM_DSI_VER_MAJOR_6G,
+				      MSM_DSI_6G_VER_MINOR_V2_1_0)) {
+		DRM_DEV_ERROR(&msm_host->pdev->dev,
+			      "RGB101010 not supported on this DSI controller\n");
+		return -EINVAL;
+	}
+
 	if (dsi->dsc) {
 		msm_host->dsc = dsi->dsc;
 		if (dsi->mode_flags & MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT)
 			msm_host->dsc_slice_per_pkt = dsi->dsc->slice_count;
 		else
 			msm_host->dsc_slice_per_pkt = 1;
-	}
-
-	if (msm_host->format == MIPI_DSI_FMT_RGB101010) {
-		if (!msm_dsi_host_version_geq(msm_host, MSM_DSI_VER_MAJOR_6G,
-					      MSM_DSI_6G_VER_MINOR_V2_1_0)) {
-			DRM_DEV_ERROR(&msm_host->pdev->dev,
-				      "RGB101010 not supported on this DSI controller\n");
-			return -EINVAL;
-		}
 
 		/*
 		 * Downstream overrides RGB101010 back to RGB888 when DSC is enabled
 		 * but widebus is not. Using RGB101010 in this case may require some
 		 * extra changes.
 		 */
-		if (msm_host->dsc &&
-		    !msm_dsi_host_is_wide_bus_enabled(&msm_host->base)) {
+		if (msm_host->format == MIPI_DSI_FMT_RGB101010 &&
+		    !msm_dsi_host_is_wide_bus_enabled(&msm_host->base))
 			dev_warn(&msm_host->pdev->dev,
 				 "RGB101010 with DSC but without widebus, may need extra changes\n");
-		}
 	}
 
 	ret = dsi_dev_attach(msm_host->pdev);
-	if (ret)
+	if (ret) {
+		msm_host->dsc = NULL;
+		msm_host->dsc_slice_per_pkt = 0;
 		return ret;
+	}
 
 	DBG("id=%d", msm_host->id);
 
@@ -1767,6 +1809,8 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	dsi_dev_detach(msm_host->pdev);
+	msm_host->dsc = NULL;
+	msm_host->dsc_slice_per_pkt = 0;
 
 	DBG("id=%d", msm_host->id);
 
@@ -2582,10 +2626,70 @@ unlock_ret:
 	return 0;
 }
 
+/* Can the vertical front porch be changed while the video engine runs? */
+bool msm_dsi_host_can_update_vfp(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+
+	return (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) &&
+	       cfg_hnd->major == MSM_DSI_VER_MAJOR_6G &&
+	       cfg_hnd->minor >= MSM_DSI_6G_VER_MINOR_V2_5_0;
+}
+
+/*
+ * Program the vertical total of the current mode. The timing registers are
+ * double buffered until msm_dsi_host_finish_vfp_update(), so the new value is
+ * used from the next frame on. The flush takes over the whole set, so write the
+ * unchanged registers as well. Does not sleep.
+ */
+void msm_dsi_host_update_vfp(struct mipi_dsi_host *host)
+{
+	static const u32 regs[] = {
+		REG_DSI_ACTIVE_H, REG_DSI_ACTIVE_V, REG_DSI_TOTAL,
+		REG_DSI_ACTIVE_HSYNC, REG_DSI_ACTIVE_VSYNC_HPOS,
+		REG_DSI_ACTIVE_VSYNC_VPOS,
+	};
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	u32 vals[ARRAY_SIZE(regs)];
+	int i;
+
+	if (WARN_ON_ONCE(!msm_host->power_on || !msm_host->mode))
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		vals[i] = dsi_read(msm_host, regs[i]);
+		if (regs[i] == REG_DSI_TOTAL) {
+			vals[i] &= ~DSI_TOTAL_V_TOTAL__MASK;
+			vals[i] |= DSI_TOTAL_V_TOTAL(msm_host->mode->vtotal - 1);
+		}
+	}
+
+	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, 1);
+	for (i = 0; i < ARRAY_SIZE(regs); i++)
+		dsi_write(msm_host, regs[i], vals[i]);
+	dsi_write(msm_host, REG_DSI_TIMING_FLUSH, 1);
+}
+
+void msm_dsi_host_finish_vfp_update(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	if (!msm_host->power_on)
+		return;
+
+	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, 0);
+	/* A flush that stays set makes "video done" interrupts go missing. */
+	dsi_write(msm_host, REG_DSI_TIMING_FLUSH, 0);
+}
+
 int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 				  const struct drm_display_mode *mode)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	/* A command may use the old mode at the same time. */
+	guard(mutex)(&msm_host->cmd_mutex);
 
 	if (msm_host->mode) {
 		drm_mode_destroy(msm_host->dev, msm_host->mode);
