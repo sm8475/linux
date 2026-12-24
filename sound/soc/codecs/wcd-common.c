@@ -126,15 +126,24 @@ int wcd_interrupt_callback(struct sdw_slave *slave, struct irq_domain *slave_irq
 		unsigned int wcd_intr_status2)
 {
 	struct regmap *regmap = dev_get_regmap(&slave->dev, NULL);
-	u32 sts1, sts2, sts3;
+	u32 sts1 = 0, sts2 = 0, sts3 = 0;
+	int ret, retries = 32;
+
+	if (!regmap || !slave_irq)
+		return IRQ_NONE;
 
 	do {
 		handle_nested_irq(irq_find_mapping(slave_irq, 0));
-		regmap_read(regmap, wcd_intr_status0, &sts1);
-		regmap_read(regmap, wcd_intr_status1, &sts2);
-		regmap_read(regmap, wcd_intr_status2, &sts3);
-
-	} while (sts1 || sts2 || sts3);
+		ret = regmap_read(regmap, wcd_intr_status0, &sts1);
+		if (ret)
+			break;
+		ret = regmap_read(regmap, wcd_intr_status1, &sts2);
+		if (ret)
+			break;
+		ret = regmap_read(regmap, wcd_intr_status2, &sts3);
+		if (ret)
+			break;
+	} while ((sts1 || sts2 || sts3) && --retries);
 
 	return IRQ_HANDLED;
 }
