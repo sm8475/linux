@@ -2388,7 +2388,8 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
 		rc = audioreach_display_port_set_media_format(graph, module, cfg);
 		break;
 	case  MODULE_ID_SMECNS_V2:
-		rc = audioreach_set_module_config(graph, module, cfg);
+		/* No config blob in the topology means nothing to send */
+		rc = module->data ? audioreach_set_module_config(graph, module, cfg) : 0;
 		break;
 	case MODULE_ID_MSIIR:
 	case MODULE_ID_IIR_MBDRC:
