@@ -41,6 +41,7 @@
 #include "../pci-host-common.h"
 #include "pcie-designware.h"
 #include "pcie-qcom-common.h"
+#include "pcie-qcom-drv.h"
 
 /* PARF registers */
 #define PARF_SYS_CTRL				0x00
@@ -63,6 +64,7 @@
 #define PARF_STATUS				0x230
 #define PARF_SID_OFFSET				0x234
 #define PARF_BDF_TRANSLATE_CFG			0x24c
+#define PARF_CLKREQ_OVERRIDE			0x2b0
 #define PARF_DBI_BASE_ADDR_V2			0x350
 #define PARF_DBI_BASE_ADDR_V2_HI		0x354
 #define PARF_SLV_ADDR_SPACE_SIZE_V2		0x358
@@ -167,6 +169,10 @@
 /* PARF_NO_SNOOP_OVERRIDE register fields */
 #define WR_NO_SNOOP_OVERRIDE_EN			BIT(1)
 #define RD_NO_SNOOP_OVERRIDE_EN			BIT(3)
+
+/* PARF_CLKREQ_OVERRIDE register fields */
+#define CLKREQ_IN_ENABLE			BIT(1)
+#define CLKREQ_IN_VALUE				BIT(3)
 
 /* PARF_DEVICE_TYPE register fields */
 #define DEVICE_TYPE_RC				0x4
@@ -327,6 +333,8 @@ struct qcom_pcie {
 	struct gpio_desc *reset;
 	int global_irq;
 	bool use_pm_opp;
+	bool active_in_suspend;
+	bool handed_over;
 	struct mutex reset_lock;
 };
 
@@ -2451,6 +2459,176 @@ err_pm_runtime_put:
 	return ret;
 }
 
+static int qcom_pcie_dev_stays_on(struct pci_dev *pdev, void *userdata)
+{
+	bool *stays_on = userdata;
+
+	if (!pci_is_bridge(pdev) && pdev->current_state == PCI_D0 &&
+	    device_may_wakeup(&pdev->dev))
+		*stays_on = true;
+
+	return *stays_on;
+}
+
+static bool dsp_handover;
+module_param(dsp_handover, bool, 0644);
+MODULE_PARM_DESC(dsp_handover, "Let the audio DSP hold a link with a wakeup device in system sleep (default: off)");
+
+/* Clocks from the PHY. It decides about them, see qmp_pcie_notify_state(). */
+static bool qcom_pcie_is_pipe_clk(const struct clk_bulk_data *clk)
+{
+	return !strcmp(clk->id, "pipe") || !strcmp(clk->id, "pipe_mux") ||
+	       !strcmp(clk->id, "phy_pipe");
+}
+
+static int qcom_pcie_enable_clks(struct qcom_pcie_resources_2_7_0 *res, bool pipe)
+{
+	int i, ret;
+
+	for (i = 0; i < res->num_clks; i++) {
+		if (qcom_pcie_is_pipe_clk(&res->clks[i]) != pipe)
+			continue;
+		ret = clk_prepare_enable(res->clks[i].clk);
+		if (ret)
+			goto err_disable;
+	}
+
+	return 0;
+
+err_disable:
+	while (i--)
+		if (qcom_pcie_is_pipe_clk(&res->clks[i]) == pipe)
+			clk_disable_unprepare(res->clks[i].clk);
+
+	return ret;
+}
+
+static int qcom_pcie_phy_notify(struct qcom_pcie *pcie, enum phy_pcie_state state)
+{
+	union phy_notify notify = { .pcie_state = state };
+	struct qcom_pcie_port *port;
+	int ret, err = 0;
+
+	list_for_each_entry(port, &pcie->ports, list) {
+		ret = phy_notify_state(port->phy, notify);
+		if (ret)
+			err = ret;
+	}
+
+	return err;
+}
+
+/*
+ * Let the DSP hold the link, and drop everything that is held for it here.
+ * The controller and the PHY keep their state. Until the link is taken back,
+ * no register of the controller or of a device behind it can be accessed.
+ */
+static int qcom_pcie_handover(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	struct device *dev = pcie->pci->dev;
+	int rc = pci_domain_nr(pcie->pci->pp.bridge->bus);
+	int ret;
+
+	ret = qcom_pcie_drv_enable(rc);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(pcie->pci->pp.cfg_blocked, true);
+	pcie->handed_over = true;
+
+	clk_bulk_disable_unprepare(res->num_clks, res->clks);
+
+	ret = qcom_pcie_phy_notify(pcie, PHY_PCIE_LINK_HANDOVER);
+	if (ret)
+		dev_warn(dev, "PHY resources stay on in sleep: %d\n", ret);
+
+	icc_disable(pcie->icc_mem);
+	icc_disable(pcie->icc_cpu);
+	if (pcie->use_pm_opp)
+		dev_pm_opp_set_opp(dev, NULL);
+
+	regulator_bulk_disable(ARRAY_SIZE(res->supplies), res->supplies);
+
+	/* Without this the link still works, but the DSP keeps it powered. */
+	qcom_pcie_drv_enable_l1ss_sleep(rc);
+
+	return 0;
+}
+
+static int qcom_pcie_takeover(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	struct device *dev = pcie->pci->dev;
+	int rc = pci_domain_nr(pcie->pci->pp.bridge->bus);
+	bool pipe_parked;
+	int ret;
+	u32 val;
+
+	/* If the DSP is gone, the link needs its resources all the more. */
+	qcom_pcie_drv_disable_l1ss_sleep(rc);
+
+	ret = regulator_bulk_enable(ARRAY_SIZE(res->supplies), res->supplies);
+	if (ret)
+		goto err;
+
+	if (pcie->use_pm_opp) {
+		ret = qcom_pcie_set_max_opp(dev);
+		if (ret)
+			goto err;
+	}
+
+	ret = icc_enable(pcie->icc_cpu);
+	if (ret)
+		goto err;
+
+	ret = icc_enable(pcie->icc_mem);
+	if (ret)
+		goto err;
+
+	ret = qcom_pcie_enable_clks(res, false);
+	if (ret)
+		goto err;
+
+	/* The DSP leaves this set if the pipe clock does not run from the PHY. */
+	val = readl(pcie->parf + PARF_CLKREQ_OVERRIDE);
+	pipe_parked = val & CLKREQ_IN_ENABLE;
+
+	ret = qcom_pcie_phy_notify(pcie, pipe_parked ?
+				   PHY_PCIE_LINK_TAKEOVER_PIPE_PARKED :
+				   PHY_PCIE_LINK_TAKEOVER);
+	if (ret)
+		goto err;
+
+	ret = qcom_pcie_enable_clks(res, true);
+	if (ret)
+		goto err;
+
+	if (pipe_parked) {
+		val &= ~CLKREQ_IN_ENABLE;
+		writel(val, pcie->parf + PARF_CLKREQ_OVERRIDE);
+		val &= ~CLKREQ_IN_VALUE;
+		writel(val, pcie->parf + PARF_CLKREQ_OVERRIDE);
+	}
+
+	qcom_pcie_drv_disable(rc);
+
+	pcie->handed_over = false;
+	WRITE_ONCE(pcie->pci->pp.cfg_blocked, false);
+
+	return 0;
+
+err:
+	/* Registers without clocks hang the bus, so keep them blocked. */
+	dev_err(dev, "Failed to take the link back: %d\n", ret);
+	return ret;
+}
+
+static bool qcom_pcie_can_handover(struct qcom_pcie *pcie)
+{
+	return dsp_handover && pcie->cfg->ops->init == qcom_pcie_init_2_7_0;
+}
+
 static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
@@ -2463,6 +2641,10 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	pcie = dev_get_drvdata(dev);
 	if (!pcie)
 		return 0;
+
+	/* Taking the link back failed, its registers are out of reach. */
+	if (pcie->handed_over)
+		return -EBUSY;
 
 	ret = dw_pcie_suspend_noirq(pcie->pci);
 	if (ret)
@@ -2480,6 +2662,22 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		if (pcie->use_pm_opp)
 			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
 	} else {
+		bool stays_on = false;
+
+		/*
+		 * A wakeup device in D0 can use the link at any time during
+		 * suspend, so the controller needs its normal votes.
+		 */
+		pci_walk_bus(pcie->pci->pp.bridge->bus, qcom_pcie_dev_stays_on,
+			     &stays_on);
+		pcie->active_in_suspend = stays_on;
+		if (stays_on) {
+			if (qcom_pcie_can_handover(pcie) &&
+			    qcom_pcie_handover(pcie))
+				dev_warn(dev, "The DSP did not take the link, it stays powered\n");
+			return 0;
+		}
+
 		/*
 		 * Set minimum bandwidth required to keep data path
 		 * functional during suspend.
@@ -2554,6 +2752,14 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 		ret = dw_pcie_resume_noirq(pcie->pci);
 		if (ret && ret != -ENODEV && ret != -EIO)
 			goto disable_icc_mem;
+	} else if (pcie->active_in_suspend) {
+		pcie->active_in_suspend = false;
+		if (!pcie->handed_over)
+			return 0;
+
+		ret = qcom_pcie_takeover(pcie);
+		if (ret)
+			return ret;
 	} else {
 		if (pm_suspend_target_state != PM_SUSPEND_MEM) {
 			if (pcie->use_pm_opp) {

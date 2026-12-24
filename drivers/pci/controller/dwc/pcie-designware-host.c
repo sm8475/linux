@@ -744,7 +744,7 @@ static void __iomem *dw_pcie_other_conf_map_bus(struct pci_bus *bus,
 	 * the system from triggering an SError if the link goes down
 	 * after this check is performed.
 	 */
-	if (!dw_pcie_link_up(pci))
+	if (READ_ONCE(pp->cfg_blocked) || !dw_pcie_link_up(pci))
 		return NULL;
 
 	busdev = ATU_BUS(bus->number) | ATU_DEV(PCI_SLOT(devfn)) |
@@ -830,7 +830,7 @@ void __iomem *dw_pcie_own_conf_map_bus(struct pci_bus *bus, unsigned int devfn, 
 	struct dw_pcie_rp *pp = bus->sysdata;
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
 
-	if (PCI_SLOT(devfn) > 0)
+	if (PCI_SLOT(devfn) > 0 || READ_ONCE(pp->cfg_blocked))
 		return NULL;
 
 	return pci->dbi_base + where;
@@ -843,6 +843,9 @@ static void __iomem *dw_pcie_ecam_conf_map_bus(struct pci_bus *bus, unsigned int
 	struct dw_pcie_rp *pp = cfg->priv;
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
 	unsigned int busn = bus->number;
+
+	if (READ_ONCE(pp->cfg_blocked))
+		return NULL;
 
 	if (busn > 0)
 		return pci_ecam_map_bus(bus, devfn, where);

@@ -330,6 +330,15 @@ config PCIE_QCOM
 	  PCIe controller uses the DesignWare core plus Qualcomm-specific
 	  hardware wrappers.
 
+config PCIE_QCOM_DRV
+	bool "Qualcomm PCIe link hand-over to the audio DSP"
+	depends on PCIE_QCOM && RPMSG=y
+	help
+	  Say Y here to let the audio DSP look after a PCIe link in system
+	  sleep when the device behind it can wake the system up. The SoC then
+	  reaches lower power states. Needs DSP firmware with the "pcie_drv"
+	  service, and must be turned on with pcie_qcom.dsp_handover=1.
+
 config PCIE_QCOM_EP
 	tristate "Qualcomm PCIe controller (endpoint mode)"
 	depends on OF && (ARCH_QCOM || COMPILE_TEST)

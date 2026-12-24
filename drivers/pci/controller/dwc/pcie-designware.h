@@ -470,6 +470,8 @@ struct dw_pcie_rp {
 	bool			bypass_ob_mem_iatu;
 	bool                    skip_l23_ready;
 	bool			skip_pwrctrl_off;
+	/* Another processor looks after the link: no register access */
+	bool			cfg_blocked;
 	/* Set if the RC loses power during suspend */
 	bool                    suspend_poweroff;
 };

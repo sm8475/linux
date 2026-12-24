@@ -60,8 +60,19 @@ enum phy_ufs_state {
 	PHY_UFS_HIBERN8_EXIT,
 };
 
+/*
+ * Another processor looks after the PCIe link for a while. The PHY keeps
+ * running, only the resources held for this processor change.
+ */
+enum phy_pcie_state {
+	PHY_PCIE_LINK_HANDOVER,
+	PHY_PCIE_LINK_TAKEOVER,
+	PHY_PCIE_LINK_TAKEOVER_PIPE_PARKED,
+};
+
 union phy_notify {
 	enum phy_ufs_state ufs_state;
+	enum phy_pcie_state pcie_state;
 };
 
 /**

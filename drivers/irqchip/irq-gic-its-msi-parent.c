@@ -256,6 +256,9 @@ static bool its_init_dev_msi_info(struct device *dev, struct irq_domain *domain,
 	if (!msi_lib_init_dev_msi_info(dev, domain, real_parent, info))
 		return false;
 
+	/* Like the GIC itself, these can always end suspend-to-idle. */
+	info->chip->flags |= IRQCHIP_SKIP_SET_WAKE;
+
 	switch(info->bus_token) {
 	case DOMAIN_BUS_PCI_DEVICE_MSI:
 	case DOMAIN_BUS_PCI_DEVICE_MSIX:

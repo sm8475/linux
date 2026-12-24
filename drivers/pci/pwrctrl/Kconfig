@@ -7,7 +7,7 @@ config PCI_PWRCTRL
 	tristate
 
 config PCI_PWRCTRL_PWRSEQ
-	tristate
+	tristate "PCI Power Control driver using the power sequencing subsystem"
 	select POWER_SEQUENCING
 	select PCI_PWRCTRL
 
