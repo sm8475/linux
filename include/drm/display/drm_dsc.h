@@ -178,6 +178,14 @@ struct drm_dsc_config {
 	 */
 	struct drm_dsc_rc_range_parameters rc_range_params[DSC_NUM_BUF_RANGES];
 	/**
+	 * @rc_params_override:
+	 * Preserve the driver-provided first_line_bpg_offset and rc_range_params
+	 * when drm_dsc_setup_rc_params() initializes the generic RC parameters.
+	 * This lets the host compute all derived fields from the same values that
+	 * the panel later packs into its picture parameter set.
+	 */
+	bool rc_params_override;
+	/**
 	 * @rc_model_size: Total size of RC model
 	 */
 	u16 rc_model_size;

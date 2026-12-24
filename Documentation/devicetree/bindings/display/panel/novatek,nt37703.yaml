@@ -43,7 +43,11 @@ properties:
 required:
   - compatible
   - reg
+  - vci-supply
+  - vdd-supply
+  - vddi-supply
   - reset-gpios
+  - port
 
 allOf:
   - $ref: panel-common.yaml#
@@ -62,9 +66,12 @@ examples:
             compatible = "motorola,bronco-tianma-v2-nt37703", "novatek,nt37703";
             reg = <0>;
 
-            vci-supply = <&vreg_l13c_3p0>;
-            vdd-supply = <&vreg_l1d_1p25>;
-            vddi-supply = <&vreg_l12c_1p8>;
+            avdd-supply = <&panel_avdd>;
+            elvdd-supply = <&panel_elvdd>;
+            elvss-supply = <&panel_elvss>;
+            vci-supply = <&panel_vci>;
+            vdd-supply = <&panel_vdd>;
+            vddi-supply = <&panel_vddi>;
             reset-gpios = <&tlmm 0 GPIO_ACTIVE_LOW>;
 
             port {

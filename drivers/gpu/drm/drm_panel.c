@@ -345,6 +345,46 @@ int drm_panel_bridge_set_orientation(struct drm_connector *connector,
 }
 EXPORT_SYMBOL(drm_panel_bridge_set_orientation);
 
+/**
+ * drm_panel_bridge_has_mode_set - can the panel change its refresh rate while on
+ * @bridge: the bridge to check
+ *
+ * Returns true if @bridge is a panel bridge and its panel implements
+ * &drm_panel_funcs.mode_set.
+ */
+bool drm_panel_bridge_has_mode_set(const struct drm_bridge *bridge)
+{
+	if (!drm_bridge_is_panel(bridge))
+		return false;
+
+	return !!drm_bridge_to_panel(bridge)->funcs->mode_set;
+}
+EXPORT_SYMBOL(drm_panel_bridge_has_mode_set);
+
+/**
+ * drm_panel_bridge_mode_set - tell the panel which mode it is driven with
+ * @bridge: a panel bridge
+ * @mode: the new mode
+ *
+ * See &drm_panel_funcs.mode_set.
+ *
+ * Returns 0 on success, -EOPNOTSUPP if the panel does not need to know, or
+ * another negative error code.
+ */
+int drm_panel_bridge_mode_set(struct drm_bridge *bridge,
+			      const struct drm_display_mode *mode)
+{
+	struct drm_panel *panel;
+
+	if (!drm_panel_bridge_has_mode_set(bridge))
+		return -EOPNOTSUPP;
+
+	panel = drm_bridge_to_panel(bridge);
+
+	return panel->funcs->mode_set(panel, mode);
+}
+EXPORT_SYMBOL(drm_panel_bridge_mode_set);
+
 static void devm_drm_panel_bridge_release(struct device *dev, void *res)
 {
 	struct drm_bridge *bridge = *(struct drm_bridge **)res;

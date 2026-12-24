@@ -12,6 +12,7 @@
 #include <linux/init.h>
 #include <linux/errno.h>
 #include <linux/byteorder/generic.h>
+#include <linux/string.h>
 
 #include <drm/display/drm_dp_helper.h>
 #include <drm/display/drm_dsc_helper.h>
@@ -1243,8 +1244,10 @@ static const struct rc_parameters *get_rc_params(const struct rc_parameters_data
  */
 int drm_dsc_setup_rc_params(struct drm_dsc_config *vdsc_cfg, enum drm_dsc_params_type type)
 {
+	struct drm_dsc_rc_range_parameters saved_rc_range_params[DSC_NUM_BUF_RANGES];
 	const struct rc_parameters_data *data;
 	const struct rc_parameters *rc_params;
+	u8 saved_first_line_bpg_offset = vdsc_cfg->first_line_bpg_offset;
 	int i;
 
 	if (WARN_ON_ONCE(!vdsc_cfg->bits_per_pixel ||
@@ -1274,6 +1277,10 @@ int drm_dsc_setup_rc_params(struct drm_dsc_config *vdsc_cfg, enum drm_dsc_params
 	if (!rc_params)
 		return -EINVAL;
 
+	if (vdsc_cfg->rc_params_override)
+		memcpy(saved_rc_range_params, vdsc_cfg->rc_range_params,
+		       sizeof(saved_rc_range_params));
+
 	vdsc_cfg->first_line_bpg_offset = rc_params->first_line_bpg_offset;
 	vdsc_cfg->initial_xmit_delay = rc_params->initial_xmit_delay;
 	vdsc_cfg->initial_offset = rc_params->initial_offset;
@@ -1294,6 +1301,12 @@ int drm_dsc_setup_rc_params(struct drm_dsc_config *vdsc_cfg, enum drm_dsc_params
 		vdsc_cfg->rc_range_params[i].range_bpg_offset =
 			rc_params->rc_range_params[i].range_bpg_offset &
 			DSC_RANGE_BPG_OFFSET_MASK;
+	}
+
+	if (vdsc_cfg->rc_params_override) {
+		vdsc_cfg->first_line_bpg_offset = saved_first_line_bpg_offset;
+		memcpy(vdsc_cfg->rc_range_params, saved_rc_range_params,
+		       sizeof(saved_rc_range_params));
 	}
 
 	return 0;

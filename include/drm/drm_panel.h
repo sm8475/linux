@@ -143,6 +143,19 @@ struct drm_panel_funcs {
 			   struct display_timing *timings);
 
 	/**
+	 * @mode_set:
+	 *
+	 * Tell the panel which mode it is going to be driven with. Called
+	 * before @prepare, and also while the panel is on, when the vertical
+	 * front porch is about to change to reach another refresh rate. All
+	 * other timings stay the same then, and the panel must not be reset.
+	 *
+	 * This function is optional. Without it the refresh rate can only be
+	 * changed with a full modeset.
+	 */
+	int (*mode_set)(struct drm_panel *panel, const struct drm_display_mode *mode);
+
+	/**
 	 * @debugfs_init:
 	 *
 	 * Allows panels to create panels-specific debugfs files.
@@ -410,6 +423,9 @@ struct drm_bridge *drm_panel_bridge_add_typed(struct drm_panel *panel,
 void drm_panel_bridge_remove(struct drm_bridge *bridge);
 int drm_panel_bridge_set_orientation(struct drm_connector *connector,
 				     struct drm_bridge *bridge);
+bool drm_panel_bridge_has_mode_set(const struct drm_bridge *bridge);
+int drm_panel_bridge_mode_set(struct drm_bridge *bridge,
+			      const struct drm_display_mode *mode);
 struct drm_bridge *devm_drm_panel_bridge_add(struct device *dev,
 					     struct drm_panel *panel);
 struct drm_bridge *devm_drm_panel_bridge_add_typed(struct device *dev,
@@ -428,6 +444,17 @@ static inline int drm_panel_bridge_set_orientation(struct drm_connector *connect
 						   struct drm_bridge *bridge)
 {
 	return -EINVAL;
+}
+
+static inline bool drm_panel_bridge_has_mode_set(const struct drm_bridge *bridge)
+{
+	return false;
+}
+
+static inline int drm_panel_bridge_mode_set(struct drm_bridge *bridge,
+					    const struct drm_display_mode *mode)
+{
+	return -EOPNOTSUPP;
 }
 #endif
 
