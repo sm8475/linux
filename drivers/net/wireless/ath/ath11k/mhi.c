@@ -19,6 +19,7 @@
 
 #define MHI_TIMEOUT_DEFAULT_MS	20000
 #define RDDM_DUMP_SIZE	0x420000
+#define ATH11K_MHI_SUSPEND_RETRIES	3
 #define MHI_CB_INVALID	0xff
 
 static const struct mhi_channel_config ath11k_mhi_channels_qca6390[] = {
@@ -390,6 +391,7 @@ int ath11k_mhi_register(struct ath11k_pci *ab_pci)
 			   of_machine_is_compatible("moto,bronco")) &&
 			  test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags);
 	mhi_ctrl->no_m3 = ab->wow_link_on;
+	mhi_ctrl->m2_suspend = ab->wow_link_on;
 
 	mhi_ctrl->rddm_size = RDDM_DUMP_SIZE;
 	mhi_ctrl->sbl_size = SZ_512K;
@@ -482,11 +484,17 @@ void ath11k_mhi_stop(struct ath11k_pci *ab_pci, bool is_suspend)
 int ath11k_mhi_suspend(struct ath11k_pci *ab_pci)
 {
 	struct ath11k_base *ab = ab_pci->ab;
+	int retries = ATH11K_MHI_SUSPEND_RETRIES;
 	int ret;
 
-	ret = mhi_pm_suspend(ab_pci->mhi_ctrl);
+	/* A message to the chip may still be on its way */
+	while ((ret = mhi_pm_suspend(ab_pci->mhi_ctrl)) == -EBUSY && retries--)
+		usleep_range(5000, 6000);
+
 	if (ret) {
-		ath11k_warn(ab, "failed to suspend mhi: %d", ret);
+		ath11k_warn(ab, "failed to suspend mhi: %d (%d messages, %d votes)\n",
+			    ret, atomic_read(&ab_pci->mhi_ctrl->pending_pkts),
+			    atomic_read(&ab_pci->mhi_ctrl->dev_wake));
 		return ret;
 	}
 

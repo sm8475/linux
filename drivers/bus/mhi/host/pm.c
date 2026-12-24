@@ -862,6 +862,69 @@ bool mhi_is_suspended(struct mhi_controller *mhi_cntrl)
 }
 EXPORT_SYMBOL_GPL(mhi_is_suspended);
 
+/* How long the device may take to go to M2 before a suspend */
+#define MHI_M2_SUSPEND_TIMEOUT_MS	25
+
+/*
+ * Suspend only the host side and leave the device in M2, where it does not use
+ * the bus. If it is still in M0 after a moment, it is left there.
+ */
+static int mhi_pm_suspend_m2(struct mhi_controller *mhi_cntrl)
+{
+	struct tasklet_struct *ctrl_task = &mhi_cntrl->mhi_event->task;
+	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+	struct mhi_chan *itr, *tmp;
+	int ret = 0;
+
+	wait_event_timeout(mhi_cntrl->state_event,
+			   mhi_cntrl->dev_state == MHI_STATE_M2 ||
+			   MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state),
+			   msecs_to_jiffies(MHI_M2_SUSPEND_TIMEOUT_MS));
+
+	/* A state change of the device must not be handled halfway in between */
+	tasklet_disable(ctrl_task);
+	write_lock_irq(&mhi_cntrl->pm_lock);
+
+	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
+		ret = -EIO;
+	} else if (atomic_read(&mhi_cntrl->dev_wake) ||
+		   atomic_read(&mhi_cntrl->pending_pkts)) {
+		ret = -EBUSY;
+	} else {
+		/* dev_state keeps the state of the device for the resume */
+		if (mhi_cntrl->pm_state == MHI_PM_M2 &&
+		    mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M0) != MHI_PM_M0)
+			ret = -EIO;
+		else if (mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M3_ENTER) != MHI_PM_M3_ENTER ||
+			 mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M3) != MHI_PM_M3)
+			ret = -EIO;
+	}
+
+	write_unlock_irq(&mhi_cntrl->pm_lock);
+	tasklet_enable(ctrl_task);
+	/* Look for an event that came while the task was disabled */
+	mhi_irq_handler(0, mhi_cntrl->mhi_event);
+
+	if (ret) {
+		if (ret != -EBUSY)
+			dev_err(dev, "Cannot suspend from PM state: %s\n",
+				to_mhi_pm_state_str(mhi_cntrl->pm_state));
+		return ret;
+	}
+
+	dev_dbg(dev, "Suspended with the device in %s\n",
+		mhi_state_str(mhi_cntrl->dev_state));
+
+	list_for_each_entry_safe(itr, tmp, &mhi_cntrl->lpm_chans, node) {
+		mutex_lock(&itr->mutex);
+		if (itr->mhi_dev)
+			mhi_notify(itr->mhi_dev, MHI_CB_LPM_ENTER);
+		mutex_unlock(&itr->mutex);
+	}
+
+	return 0;
+}
+
 int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 {
 	struct mhi_chan *itr, *tmp;
@@ -879,6 +942,9 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 	if (atomic_read(&mhi_cntrl->dev_wake) ||
 	    atomic_read(&mhi_cntrl->pending_pkts))
 		return -EBUSY;
+
+	if (mhi_cntrl->no_m3 && mhi_cntrl->m2_suspend)
+		return mhi_pm_suspend_m2(mhi_cntrl);
 
 	/* Take MHI out of M2 state */
 	read_lock_bh(&mhi_cntrl->pm_lock);
@@ -967,6 +1033,44 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 }
 EXPORT_SYMBOL_GPL(mhi_pm_suspend);
 
+/* Go on in the state in which mhi_pm_suspend_m2() has left the device */
+static int mhi_pm_resume_m2(struct mhi_controller *mhi_cntrl)
+{
+	struct tasklet_struct *ctrl_task = &mhi_cntrl->mhi_event->task;
+	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+	bool in_m2;
+	int ret = 0;
+
+	tasklet_disable(ctrl_task);
+	write_lock_irq(&mhi_cntrl->pm_lock);
+
+	in_m2 = mhi_cntrl->dev_state == MHI_STATE_M2;
+	if (mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M3_EXIT) != MHI_PM_M3_EXIT ||
+	    mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M0) != MHI_PM_M0 ||
+	    (in_m2 && mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M2) != MHI_PM_M2))
+		ret = -EIO;
+
+	write_unlock_irq(&mhi_cntrl->pm_lock);
+
+	if (ret) {
+		dev_err(dev, "Cannot resume from PM state: %s\n",
+			to_mhi_pm_state_str(mhi_cntrl->pm_state));
+	} else if (in_m2) {
+		/* Wake the device. It answers with a change to M0. */
+		read_lock_bh(&mhi_cntrl->pm_lock);
+		mhi_cntrl->wake_get(mhi_cntrl, true);
+		mhi_cntrl->wake_put(mhi_cntrl, true);
+		read_unlock_bh(&mhi_cntrl->pm_lock);
+	} else {
+		ret = mhi_pm_m0_transition(mhi_cntrl);
+	}
+
+	tasklet_enable(ctrl_task);
+	mhi_irq_handler(0, mhi_cntrl->mhi_event);
+
+	return ret;
+}
+
 static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 {
 	struct mhi_chan *itr, *tmp;
@@ -999,6 +1103,9 @@ static int __mhi_pm_resume(struct mhi_controller *mhi_cntrl, bool force)
 			mhi_notify(itr->mhi_dev, MHI_CB_LPM_EXIT);
 		mutex_unlock(&itr->mutex);
 	}
+
+	if (mhi_cntrl->no_m3 && mhi_cntrl->m2_suspend)
+		return mhi_pm_resume_m2(mhi_cntrl);
 
 	write_lock_irq(&mhi_cntrl->pm_lock);
 	cur_state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M3_EXIT);
