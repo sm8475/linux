@@ -173,6 +173,7 @@ static const struct of_device_id qcom_ubwc_configs[] __maybe_unused = {
 	{ .compatible = "qcom,sm8250", .data = &ubwc_4_0_hbb16, },
 	{ .compatible = "qcom,sm8350", .data = &ubwc_4_0_hbb16, },
 	{ .compatible = "qcom,sm8450", .data = &ubwc_4_0_hbb16, },
+	{ .compatible = "qcom,sm8475", .data = &ubwc_4_0_hbb16, },
 	/*
 	 * Cape is SM8475, a variant of SM8450. Bootloaders can replace the
 	 * compatible of the device tree with that of the vendor's overlay,
