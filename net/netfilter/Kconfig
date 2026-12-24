@@ -1514,6 +1514,26 @@ config NETFILTER_XT_MATCH_QUOTA
 	  If you want to compile it as a module, say M here and read
 	  <file:Documentation/kbuild/modules.rst>.  If unsure, say `N'.
 
+config NETFILTER_XT_MATCH_QUOTA2
+	tristate '"quota2" match support'
+	depends on NETFILTER_ADVANCED && PROC_FS
+	help
+	  This option adds a `quota2' match: a byte counter with a name, which
+	  several rules can share and user space can read and set below
+	  /proc/net/xt_quota. Android uses it for mobile data limits.
+
+	  If you want to compile it as a module, say M here. If unsure, say `N'.
+
+config NETFILTER_XT_MATCH_QUOTA2_LOG
+	bool '"quota2" message when a quota is used up'
+	depends on NETFILTER_XT_MATCH_QUOTA2
+	help
+	  Send one netlink message (NETLINK_NFLOG family, in the format of the
+	  former ipt_ULOG) when a quota is used up. Android's data usage
+	  warnings need it.
+
+	  If unsure, say `N'.
+
 config NETFILTER_XT_MATCH_RATEEST
 	tristate '"rateest" match support'
 	depends on NETFILTER_ADVANCED
