@@ -80,6 +80,19 @@ config VIDEO_GC0310
 	  To compile this driver as a module, choose M here: the
 	  module will be called gc0310.
 
+config VIDEO_BRONCO_CAM
+	tristate "HI1336, OV32B40 and OV50A sensors (Motorola ThinkPhone)"
+	select V4L2_CCI_I2C
+	help
+	  Ultrawide, front and main camera of the Motorola ThinkPhone.
+
+config VIDEO_GC02M1
+	tristate "GalaxyCore gc02m1 and gc02m1b sensor support"
+	select V4L2_CCI_I2C
+	help
+	  Sensor driver for the GalaxyCore GC02M1 (Bayer) and GC02M1B
+	  (monochrome) 2 megapixel image sensors.
+
 config VIDEO_GC05A2
 	tristate "GalaxyCore gc05a2 sensor support"
 	select V4L2_CCI_I2C

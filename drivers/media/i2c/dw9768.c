@@ -108,6 +108,9 @@ struct dw9768 {
 	u32 aac_timing;
 	u32 clock_presc;
 	u32 move_delay_us;
+	/* powered since the first focus setting, until the last close */
+	bool in_use;
+	unsigned int users;
 };
 
 static inline struct dw9768 *sd_to_dw9768(struct v4l2_subdev *subdev)
@@ -356,6 +359,15 @@ static int dw9768_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct dw9768 *dw9768 = container_of(ctrl->handler,
 					     struct dw9768, ctrls);
+	int ret;
+
+	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE && !dw9768->in_use) {
+		/* The lens clicks when it gets power: not before it is needed. */
+		ret = pm_runtime_resume_and_get(dw9768->sd.dev);
+		if (ret)
+			return ret;
+		dw9768->in_use = true;
+	}
 
 	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
 		return dw9768_set_dac(dw9768, ctrl->val);
@@ -369,12 +381,25 @@ static const struct v4l2_ctrl_ops dw9768_ctrl_ops = {
 
 static int dw9768_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
-	return pm_runtime_resume_and_get(sd->dev);
+	struct dw9768 *lens = sd_to_dw9768(sd);
+
+	mutex_lock(sd->ctrl_handler->lock);
+	lens->users++;
+	mutex_unlock(sd->ctrl_handler->lock);
+
+	return 0;
 }
 
 static int dw9768_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
-	pm_runtime_put_autosuspend(sd->dev);
+	struct dw9768 *lens = sd_to_dw9768(sd);
+
+	mutex_lock(sd->ctrl_handler->lock);
+	if (!--lens->users && lens->in_use) {
+		lens->in_use = false;
+		pm_runtime_put_autosuspend(sd->dev);
+	}
+	mutex_unlock(sd->ctrl_handler->lock);
 
 	return 0;
 }
@@ -396,6 +421,10 @@ static int dw9768_init_controls(struct dw9768 *dw9768)
 	dw9768->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE, 0,
 					  DW9768_MAX_FOCUS_POS,
 					  DW9768_FOCUS_STEPS, 0);
+
+	/* Also when the value stays the same: this is what powers the lens. */
+	if (dw9768->focus)
+		dw9768->focus->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
 
 	if (hdl->error)
 		return hdl->error;

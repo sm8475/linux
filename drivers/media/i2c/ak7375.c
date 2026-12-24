@@ -80,6 +80,9 @@ struct ak7375_device {
 
 	/* active or standby mode */
 	bool active;
+	/* powered since the first focus setting, until the last close */
+	bool in_use;
+	unsigned int users;
 };
 
 static inline struct ak7375_device *to_ak7375_vcm(struct v4l2_ctrl *ctrl)
@@ -118,6 +121,15 @@ static int ak7375_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct ak7375_device *dev_vcm = to_ak7375_vcm(ctrl);
 	const struct ak73xx_chipdef *cdef = dev_vcm->cdef;
+	int ret;
+
+	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE && !dev_vcm->in_use) {
+		/* The lens clicks when it gets power: not before it is needed. */
+		ret = pm_runtime_resume_and_get(dev_vcm->sd.dev);
+		if (ret)
+			return ret;
+		dev_vcm->in_use = true;
+	}
 
 	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
 		return ak7375_i2c_write(dev_vcm, cdef->reg_position,
@@ -132,12 +144,25 @@ static const struct v4l2_ctrl_ops ak7375_vcm_ctrl_ops = {
 
 static int ak7375_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
-	return pm_runtime_resume_and_get(sd->dev);
+	struct ak7375_device *lens = sd_to_ak7375_vcm(sd);
+
+	mutex_lock(sd->ctrl_handler->lock);
+	lens->users++;
+	mutex_unlock(sd->ctrl_handler->lock);
+
+	return 0;
 }
 
 static int ak7375_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
-	pm_runtime_put(sd->dev);
+	struct ak7375_device *lens = sd_to_ak7375_vcm(sd);
+
+	mutex_lock(sd->ctrl_handler->lock);
+	if (!--lens->users && lens->in_use) {
+		lens->in_use = false;
+		pm_runtime_put(sd->dev);
+	}
+	mutex_unlock(sd->ctrl_handler->lock);
 
 	return 0;
 }
@@ -166,6 +191,10 @@ static int ak7375_init_controls(struct ak7375_device *dev_vcm)
 
 	dev_vcm->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
 		0, cdef->focus_pos_max, cdef->focus_steps, 0);
+
+	/* Also when the value stays the same: this is what powers the lens. */
+	if (dev_vcm->focus)
+		dev_vcm->focus->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
 
 	if (hdl->error)
 		dev_err(dev_vcm->sd.dev, "%s fail error: 0x%x\n",
@@ -308,8 +337,13 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
 			       cdef->mode_active, 1);
 	if (ret) {
 		dev_err(dev, "%s I2C failure: %d\n", __func__, ret);
+		regulator_bulk_disable(ARRAY_SIZE(ak7375_supply_names),
+				       ak7375_dev->supplies);
 		return ret;
 	}
+
+	/* The AK7377 does not answer right after it leaves standby. */
+	usleep_range(100, 200);
 
 	for (val = ak7375_dev->focus->val % cdef->ctrl_steps;
 	     val <= ak7375_dev->focus->val;

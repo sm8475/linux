@@ -777,9 +777,9 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 			return -ENOLINK;
 	}
 
-	if (csid->phy.need_vc_update) {
+	if (csid->phy.need_vc_update || !enable) {
 		csid->res->hw_ops->configure_stream(csid, enable);
-		csid->phy.need_vc_update = false;
+		csid->phy.need_vc_update = !enable;
 	}
 
 	return 0;
@@ -834,7 +834,7 @@ static void csid_try_format(struct csid_device *csid,
 		if (i >= csid->res->formats->nformats)
 			fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
 
-		fmt->width = clamp_t(u32, fmt->width, 1, 8191);
+		fmt->width = clamp_t(u32, fmt->width, 1, 8192);
 		fmt->height = clamp_t(u32, fmt->height, 1, 8191);
 
 		fmt->field = V4L2_FIELD_NONE;
@@ -864,7 +864,7 @@ static void csid_try_format(struct csid_device *csid,
 			if (i >= csid->res->formats->nformats)
 				fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
 
-			fmt->width = clamp_t(u32, fmt->width, 1, 8191);
+			fmt->width = clamp_t(u32, fmt->width, 1, 8192);
 			fmt->height = clamp_t(u32, fmt->height, 1, 8191);
 
 			fmt->field = V4L2_FIELD_NONE;
@@ -1290,6 +1290,7 @@ static int csid_link_setup(struct media_entity *entity,
 			lane_cfg = &csiphy->cfg.csi2->lane_cfg;
 			csid->phy.lane_cnt = lane_cfg->num_data;
 			csid->phy.lane_assign = csid_get_lane_assign(lane_cfg, lane_cfg->num_data);
+			csid->phy.is_cphy = lane_cfg->is_cphy;
 			csid->tpg_linked = false;
 		}
 	}

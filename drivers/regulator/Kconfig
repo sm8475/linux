@@ -1916,4 +1916,12 @@ config REGULATOR_QCOM_LABIBB
 	  boost regulator and IBB can be used as a negative boost regulator
 	  for LCD display panel.
 
+config REGULATOR_WL2864C
+	tristate "Will Semiconductor WL2864C camera regulators"
+	depends on I2C && OF
+	select REGMAP_I2C
+	help
+	  Say Y or M here to support the seven LDOs of the WL2864C, which
+	  supply camera modules on some phones.
+
 endif

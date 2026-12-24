@@ -105,6 +105,25 @@ properties:
     maxItems: 1
     description: Reference clock handle
 
+  qcom,bt-off-wlan-delay-ms:
+    description:
+      Minimum time between BT_EN going low (or probe) and WLAN_EN going high
+      while Bluetooth is off, for boards whose PMU needs to settle.
+
+  qcom,wlan-off-bt-delay-ms:
+    description:
+      Minimum time between both enables being low (or probe) and BT_EN going
+      high while WLAN is off, for the PMU AON output to discharge. Boards
+      that set either delay also get a 4-5 ms XO hold after an enable.
+
+  pinctrl-names:
+    items:
+      - const: wlan-active
+      - const: wlan-sleep
+
+  pinctrl-0: true
+  pinctrl-1: true
+
   regulators:
     type: object
     description:
@@ -117,6 +136,17 @@ properties:
         unevaluatedProperties: false
 
     additionalProperties: false
+
+patternProperties:
+  "^qcom,vdd[a-z0-9]+-microvolt$":
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Consumer voltage range <min max> voted on the matching supply before it
+      is enabled and released after it is disabled. Without any such
+      property the supplies are enabled together with no voltage request.
+    items:
+      - description: minimum voltage in microvolts
+      - description: maximum voltage in microvolts
 
 required:
   - compatible

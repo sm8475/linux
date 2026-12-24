@@ -2,6 +2,9 @@
 /*
  * GalaxyCore GC02M1 / GC02M1B image sensor driver
  *
+ * By Gregor Sprint <gregor@sprintcx.de>, from his SM8450 kernel:
+ * https://github.com/omnipha/linux-qualcomm-sm8450
+ *
  * One fixed mode: 1600x1200 RAW10 (Bayer or monochrome), ~30 fps,
  * one MIPI D-PHY lane at 672 Mbps from a 19.2 MHz MCLK.
  */
