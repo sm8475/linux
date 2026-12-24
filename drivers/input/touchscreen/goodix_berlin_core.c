@@ -32,6 +32,14 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/cleanup.h>
+#include <linux/completion.h>
+#include <linux/devm-helpers.h>
+#include <linux/mutex.h>
+#include <linux/pm_wakeup.h>
+#include <linux/workqueue.h>
+
+#include <drm/drm_panel.h>
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
 
@@ -43,6 +51,7 @@
 
 #define GOODIX_BERLIN_TOUCH_EVENT		BIT(7)
 #define GOODIX_BERLIN_REQUEST_EVENT		BIT(6)
+#define GOODIX_BERLIN_GESTURE_EVENT		BIT(5)
 #define GOODIX_BERLIN_TOUCH_COUNT_MASK		GENMASK(3, 0)
 
 #define GOODIX_BERLIN_REQUEST_CODE_RESET	3
@@ -59,6 +68,22 @@
 #define GOODIX_BERLIN_IC_INFO_MAX_LEN		SZ_1K
 
 #define GOODIX_BERLIN_CHECKSUM_SIZE		sizeof(u16)
+
+#define GOODIX_BERLIN_CMD_GESTURE		0xA6
+#define GOODIX_BERLIN_CMD_ACK_BUSY		0x02
+#define GOODIX_BERLIN_CMD_ACK_OK		0x80
+#define GOODIX_BERLIN_CMD_RETRY			6
+
+/* Gesture mask of the Berlin D chips: a cleared bit enables the gesture */
+#define GOODIX_BERLIN_GESTURE_NONE		0xFFFF
+#define GOODIX_BERLIN_GESTURE_DOUBLE_TAP	BIT(7)
+#define GOODIX_BERLIN_GESTURE_FINGERPRINT	BIT(13)
+
+#define GOODIX_BERLIN_GESTURE_ID_DOUBLE_TAP	0xCC
+#define GOODIX_BERLIN_GESTURE_ID_FINGER_DOWN	0x46
+
+/* Time for user space to take over after a press on the fingerprint sensor */
+#define GOODIX_BERLIN_PRESS_WAKE_MS		1000
 
 struct goodix_berlin_fw_version {
 	u8 rom_pid[6];
@@ -161,6 +186,14 @@ struct goodix_berlin_event {
 		GOODIX_BERLIN_CHECKSUM_SIZE];
 };
 
+struct goodix_berlin_cmd {
+	u8 state;
+	u8 ack;
+	u8 len;		/* from this byte up to the end of the checksum */
+	u8 cmd;
+	u8 data[12];
+};
+
 struct goodix_berlin_core {
 	struct device *dev;
 	struct regmap *regmap;
@@ -174,6 +207,18 @@ struct goodix_berlin_core {
 
 	/* Runtime parameters extracted from IC_INFO buffer  */
 	u32 touch_data_addr;
+	u32 cmd_addr;
+
+	/* Gestures while the panel is off */
+	struct drm_panel_follower panel_follower;
+	struct work_struct panel_work;
+	struct mutex gesture_lock;	/* wanted_gestures */
+	u16 wanted_gestures;
+	u16 active_gestures;
+	bool panel_on;
+	bool udfps_pressed;
+	bool wake_armed;
+	struct completion resumed;
 
 	const struct goodix_berlin_ic_data *ic_data;
 
@@ -349,6 +394,7 @@ static int goodix_berlin_parse_ic_info(struct goodix_berlin_core *cd,
 
 	misc = (struct goodix_berlin_ic_info_misc *)&data[offset];
 	cd->touch_data_addr = le32_to_cpu(misc->touch_data_addr);
+	cd->cmd_addr = le32_to_cpu(misc->cmd_addr);
 
 	return 0;
 
@@ -514,10 +560,162 @@ static int goodix_berlin_request_handle_reset(struct goodix_berlin_core *cd)
 	return 0;
 }
 
+static int goodix_berlin_send_gesture_cmd(struct goodix_berlin_core *cd,
+					  u16 mask)
+{
+	struct goodix_berlin_cmd cmd = {
+		.len = 6,
+		.cmd = GOODIX_BERLIN_CMD_GESTURE,
+	};
+	struct goodix_berlin_cmd ack;
+	int retry, i, error;
+
+	put_unaligned_le16(mask, &cmd.data[0]);
+	put_unaligned_le16(cmd.len + cmd.cmd + cmd.data[0] + cmd.data[1],
+			   &cmd.data[2]);
+
+	for (retry = 0; retry < GOODIX_BERLIN_CMD_RETRY; retry++) {
+		error = regmap_raw_write(cd->regmap, cd->cmd_addr, &cmd,
+					 sizeof(cmd));
+		if (error)
+			return error;
+
+		for (i = 0; i < GOODIX_BERLIN_CMD_RETRY; i++) {
+			error = regmap_raw_read(cd->regmap, cd->cmd_addr, &ack,
+						sizeof(ack));
+			if (error)
+				return error;
+
+			if (ack.ack == GOODIX_BERLIN_CMD_ACK_OK) {
+				usleep_range(2000, 2100);
+				return 0;
+			}
+
+			usleep_range(1000, 1100);
+			if (ack.ack && ack.ack != GOODIX_BERLIN_CMD_ACK_BUSY)
+				break;
+		}
+	}
+
+	return -ETIMEDOUT;
+}
+
+/* Only a reset leaves gesture mode */
+static void goodix_berlin_leave_gesture_mode(struct goodix_berlin_core *cd)
+{
+	gpiod_set_value_cansleep(cd->reset_gpio, 1);
+	usleep_range(2000, 2100);
+	gpiod_set_value_cansleep(cd->reset_gpio, 0);
+	usleep_range(4000, 4100);
+	goodix_berlin_dev_confirm(cd);
+	msleep(GOODIX_BERLIN_NORMAL_RESET_DELAY_MS);
+}
+
+static void goodix_berlin_panel_work(struct work_struct *work)
+{
+	struct goodix_berlin_core *cd =
+		container_of(work, struct goodix_berlin_core, panel_work);
+	u16 gestures = READ_ONCE(cd->panel_on) ? 0 :
+		       READ_ONCE(cd->wanted_gestures);
+	int error;
+
+	if (gestures == cd->active_gestures)
+		return;
+
+	disable_irq(cd->irq);
+
+	if (gestures) {
+		/* The vendor driver clears all gestures before it selects one */
+		error = goodix_berlin_send_gesture_cmd(cd,
+						       GOODIX_BERLIN_GESTURE_NONE);
+		if (!error)
+			error = goodix_berlin_send_gesture_cmd(cd, ~gestures);
+		if (error) {
+			dev_err(cd->dev, "failed to enter gesture mode: %d\n",
+				error);
+			goodix_berlin_leave_gesture_mode(cd);
+			cd->active_gestures = 0;
+		} else {
+			/* Lift fingers that were down when the panel went off */
+			input_mt_sync_frame(cd->input_dev);
+			input_sync(cd->input_dev);
+			msleep(16);
+			cd->active_gestures = gestures;
+		}
+	} else {
+		goodix_berlin_leave_gesture_mode(cd);
+		cd->active_gestures = 0;
+	}
+
+	enable_irq(cd->irq);
+}
+
+static int goodix_berlin_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct goodix_berlin_core *cd =
+		container_of(follower, struct goodix_berlin_core, panel_follower);
+
+	WRITE_ONCE(cd->panel_on, true);
+	WRITE_ONCE(cd->udfps_pressed, false);
+	/* The reset takes 100 ms, do not make the panel wait for it */
+	schedule_work(&cd->panel_work);
+
+	return 0;
+}
+
+static int goodix_berlin_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct goodix_berlin_core *cd =
+		container_of(follower, struct goodix_berlin_core, panel_follower);
+
+	WRITE_ONCE(cd->panel_on, false);
+	schedule_work(&cd->panel_work);
+
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs goodix_berlin_panel_funcs = {
+	.panel_prepared = goodix_berlin_panel_prepared,
+	.panel_unpreparing = goodix_berlin_panel_unpreparing,
+};
+
+static void goodix_berlin_gesture_handler(struct goodix_berlin_core *cd)
+{
+	switch (cd->event.hdr.reserved2[1]) {
+	case GOODIX_BERLIN_GESTURE_ID_DOUBLE_TAP:
+		if (!(cd->active_gestures & GOODIX_BERLIN_GESTURE_DOUBLE_TAP))
+			return;
+
+		input_report_key(cd->input_dev, KEY_WAKEUP, 1);
+		input_sync(cd->input_dev);
+		input_report_key(cd->input_dev, KEY_WAKEUP, 0);
+		input_sync(cd->input_dev);
+		break;
+
+	case GOODIX_BERLIN_GESTURE_ID_FINGER_DOWN:
+		if (!(cd->active_gestures & GOODIX_BERLIN_GESTURE_FINGERPRINT))
+			return;
+
+		pm_wakeup_event(cd->dev, GOODIX_BERLIN_PRESS_WAKE_MS);
+		WRITE_ONCE(cd->udfps_pressed, true);
+		sysfs_notify(&cd->dev->kobj, NULL, "udfps_pressed");
+		break;
+	}
+}
+
 static irqreturn_t goodix_berlin_irq(int irq, void *data)
 {
 	struct goodix_berlin_core *cd = data;
 	int error;
+
+	/* A gesture can end system sleep, or stop it, before the bus is back */
+	if (!completion_done(&cd->resumed)) {
+		pm_wakeup_event(cd->dev, GOODIX_BERLIN_PRESS_WAKE_MS);
+		if (!wait_for_completion_timeout(&cd->resumed, HZ)) {
+			dev_warn_ratelimited(cd->dev, "no bus for a gesture\n");
+			return IRQ_HANDLED;
+		}
+	}
 
 	/*
 	 * First, read buffer with space for 2 touch events:
@@ -579,6 +777,8 @@ static irqreturn_t goodix_berlin_irq(int irq, void *data)
 
 	if (cd->event.hdr.status & GOODIX_BERLIN_TOUCH_EVENT)
 		goodix_berlin_touch_handler(cd);
+	else if (cd->event.hdr.status & GOODIX_BERLIN_GESTURE_EVENT)
+		goodix_berlin_gesture_handler(cd);
 
 	if (cd->event.hdr.status & GOODIX_BERLIN_REQUEST_EVENT) {
 		switch (cd->event.hdr.request_type) {
@@ -626,6 +826,9 @@ static int goodix_berlin_input_dev_config(struct goodix_berlin_core *cd,
 			     0, SZ_64K - 1, 0, 0);
 	input_set_abs_params(cd->input_dev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
 
+	if (drm_is_panel_follower(cd->dev))
+		input_set_capability(input_dev, EV_KEY, KEY_WAKEUP);
+
 	touchscreen_parse_properties(cd->input_dev, true, &cd->props);
 
 	/*
@@ -652,8 +855,23 @@ static int goodix_berlin_suspend(struct device *dev)
 {
 	struct goodix_berlin_core *cd = dev_get_drvdata(dev);
 
+	flush_work(&cd->panel_work);
+
+	if (cd->active_gestures && device_may_wakeup(dev)) {
+		/* Let a running handler finish, make the next one wait */
+		disable_irq(cd->irq);
+		reinit_completion(&cd->resumed);
+		enable_irq(cd->irq);
+		if (!enable_irq_wake(cd->irq)) {
+			cd->wake_armed = true;
+			return 0;
+		}
+		complete_all(&cd->resumed);
+	}
+
 	disable_irq(cd->irq);
 	goodix_berlin_power_off(cd);
+	cd->active_gestures = 0;
 
 	return 0;
 }
@@ -663,11 +881,19 @@ static int goodix_berlin_resume(struct device *dev)
 	struct goodix_berlin_core *cd = dev_get_drvdata(dev);
 	int error;
 
+	if (cd->wake_armed) {
+		cd->wake_armed = false;
+		disable_irq_wake(cd->irq);
+		complete_all(&cd->resumed);
+		return 0;
+	}
+
 	error = goodix_berlin_power_on(cd);
 	if (error)
 		return error;
 
 	enable_irq(cd->irq);
+	schedule_work(&cd->panel_work);
 
 	return 0;
 }
@@ -715,7 +941,87 @@ static const struct bin_attribute *const goodix_berlin_bin_attrs[] = {
 	NULL,
 };
 
+static ssize_t goodix_berlin_gesture_store(struct device *dev, const char *buf,
+					   size_t count, u16 gesture)
+{
+	struct goodix_berlin_core *cd = dev_get_drvdata(dev);
+	bool enable;
+	int error;
+
+	error = kstrtobool(buf, &enable);
+	if (error)
+		return error;
+
+	if (!cd->panel_follower.panel)
+		return -EOPNOTSUPP;
+
+	scoped_guard(mutex, &cd->gesture_lock) {
+		if (gesture == GOODIX_BERLIN_GESTURE_FINGERPRINT)
+			WRITE_ONCE(cd->udfps_pressed, false);
+		WRITE_ONCE(cd->wanted_gestures, enable ?
+			   cd->wanted_gestures | gesture :
+			   cd->wanted_gestures & ~gesture);
+	}
+	schedule_work(&cd->panel_work);
+
+	return count;
+}
+
+static ssize_t double_tap_wake_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct goodix_berlin_core *cd = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", !!(READ_ONCE(cd->wanted_gestures) &
+					  GOODIX_BERLIN_GESTURE_DOUBLE_TAP));
+}
+
+static ssize_t double_tap_wake_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	return goodix_berlin_gesture_store(dev, buf, count,
+					   GOODIX_BERLIN_GESTURE_DOUBLE_TAP);
+}
+static DEVICE_ATTR_RW(double_tap_wake);
+
+static ssize_t udfps_enabled_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct goodix_berlin_core *cd = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", !!(READ_ONCE(cd->wanted_gestures) &
+					  GOODIX_BERLIN_GESTURE_FINGERPRINT));
+}
+
+static ssize_t udfps_enabled_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	return goodix_berlin_gesture_store(dev, buf, count,
+					   GOODIX_BERLIN_GESTURE_FINGERPRINT);
+}
+static DEVICE_ATTR_RW(udfps_enabled);
+
+/* Can be polled. Stays 1 until the panel is on or udfps_enabled is written. */
+static ssize_t udfps_pressed_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct goodix_berlin_core *cd = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(cd->udfps_pressed));
+}
+static DEVICE_ATTR_RO(udfps_pressed);
+
+static struct attribute *goodix_berlin_attrs[] = {
+	&dev_attr_double_tap_wake.attr,
+	&dev_attr_udfps_enabled.attr,
+	&dev_attr_udfps_pressed.attr,
+	NULL,
+};
+
 static const struct attribute_group goodix_berlin_attr_group = {
+	.attrs = goodix_berlin_attrs,
 	.bin_attrs = goodix_berlin_bin_attrs,
 };
 
@@ -745,6 +1051,14 @@ int goodix_berlin_probe(struct device *dev, int irq, const struct input_id *id,
 	cd->regmap = regmap;
 	cd->irq = irq;
 	cd->ic_data = ic_data;
+	cd->panel_on = true;
+	INIT_WORK(&cd->panel_work, goodix_berlin_panel_work);
+	init_completion(&cd->resumed);
+	complete_all(&cd->resumed);
+
+	error = devm_mutex_init(dev, &cd->gesture_lock);
+	if (error)
+		return error;
 
 	cd->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(cd->reset_gpio))
@@ -797,6 +1111,25 @@ int goodix_berlin_probe(struct device *dev, int irq, const struct input_id *id,
 	}
 
 	dev_set_drvdata(dev, cd);
+
+	/* Gestures need a reset line, and are only known for the Berlin D chips */
+	if (drm_is_panel_follower(dev) && cd->reset_gpio && cd->cmd_addr &&
+	    ic_data->ic_info_addr == GOODIX_BERLIN_IC_INFO_ADDR_D) {
+		error = devm_work_autocancel(dev, &cd->panel_work,
+					     goodix_berlin_panel_work);
+		if (error)
+			return error;
+
+		error = devm_device_init_wakeup(dev);
+		if (error)
+			return error;
+
+		cd->panel_follower.funcs = &goodix_berlin_panel_funcs;
+		error = devm_drm_panel_add_follower(dev, &cd->panel_follower);
+		if (error)
+			return dev_err_probe(dev, error,
+					     "failed to follow the panel\n");
+	}
 
 	dev_dbg(dev, "Goodix Berlin %s Touchscreen Controller",
 		cd->fw_version.patch_pid);

@@ -508,6 +508,16 @@ config INPUT_REGULATOR_HAPTIC
 	  To compile this driver as a module, choose M here: the
 	  module will be called regulator-haptic.
 
+config INPUT_QCOM_PM8350B_HAPTICS
+	tristate "Qualcomm PM8350B vibration motor support"
+	depends on MFD_SPMI_PMIC && INPUT
+	help
+	  Say Y here to support the vibration motor driver of the Qualcomm
+	  PM8350B PMIC, found in phones with SM8350, SM8450 or SM8475.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called qcom-pm8350b-haptics.
+
 config INPUT_RETU_PWRBUTTON
 	tristate "Retu Power button Driver"
 	depends on MFD_RETU
