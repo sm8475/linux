@@ -16,7 +16,9 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/xarray.h>
+#include <linux/pm_opp.h>
 
 #include <linux/firmware/qcom/qcom_scm.h>
 
@@ -113,6 +115,8 @@ struct qcom_ice {
 	bool use_hwkm;
 	bool hwkm_init_complete;
 	u8 hwkm_version;
+	unsigned long core_clk_freq;
+	bool has_opp;
 };
 
 static DEFINE_XARRAY(ice_handles);
@@ -315,6 +319,10 @@ int qcom_ice_resume(struct qcom_ice *ice)
 	struct device *dev = ice->dev;
 	int err;
 
+	/* Restore the ICE core clk freq */
+	if (ice->has_opp && ice->core_clk_freq)
+		dev_pm_opp_set_rate(ice->dev, ice->core_clk_freq);
+
 	err = clk_prepare_enable(ice->core_clk);
 	if (err) {
 		dev_err(dev, "Failed to enable core clock: %d\n", err);
@@ -335,6 +343,11 @@ int qcom_ice_suspend(struct qcom_ice *ice)
 {
 	clk_disable_unprepare(ice->iface_clk);
 	clk_disable_unprepare(ice->core_clk);
+
+	/* Drop the clock votes while suspend */
+	if (ice->has_opp)
+		dev_pm_opp_set_rate(ice->dev, 0);
+
 	ice->hwkm_init_complete = false;
 
 	return 0;
@@ -385,9 +398,58 @@ static int qcom_ice_program_wrapped_key(struct qcom_ice *ice, unsigned int slot,
 	return 0;
 }
 
+/*
+ * Write a slot's configuration and wait until the register holds it. A read
+ * right after a write can still return the old value, so each write to a slot
+ * has to differ from the one before, or the wait means nothing.
+ */
+static int qcom_ice_write_cryptocfg(struct qcom_ice *ice, unsigned int slot,
+				    union crypto_cfg cfg)
+{
+	u32 val;
+
+	qcom_ice_writel(ice, le32_to_cpu(cfg.regval), QCOM_ICE_REG_CRYPTOCFG(slot));
+	return readl_poll_timeout(ice->base + QCOM_ICE_REG_CRYPTOCFG(slot), val,
+				  val == le32_to_cpu(cfg.regval), 1, 1000);
+}
+
+/*
+ * Some TrustZone versions (SM8475) report success but leave the data unit size
+ * at 0. ICE then counts in 512-byte units, and data can only be read back with
+ * the request boundaries it was written with. So write the whole configuration
+ * here, as for wrapped keys. Do not build it from what the register holds: the
+ * value can be old, and a cipher number of 0 selects AES-128-XTS.
+ */
+static int qcom_ice_enable_raw_key(struct qcom_ice *ice, unsigned int slot,
+				   u8 dusize)
+{
+	union crypto_cfg cfg = {};
+	int err;
+
+	/* The slot takes a new configuration only while it is disabled. */
+	err = qcom_ice_write_cryptocfg(ice, slot, cfg);
+	if (!err) {
+		cfg.dusize = dusize;
+		cfg.capidx = QCOM_SCM_ICE_CIPHER_AES_256_XTS;
+		err = qcom_ice_write_cryptocfg(ice, slot, cfg);
+	}
+	if (!err) {
+		cfg.cfge = QCOM_ICE_HWKM_CFG_ENABLE_VAL;
+		err = qcom_ice_write_cryptocfg(ice, slot, cfg);
+	}
+	if (!err)
+		return 0;
+
+	dev_err_ratelimited(ice->dev, "Slot %u does not take its configuration\n", slot);
+	qcom_ice_writel(ice, 0, QCOM_ICE_REG_CRYPTOCFG(slot));
+	qcom_scm_ice_invalidate_key(slot);
+	return -EIO;
+}
+
 int qcom_ice_program_key(struct qcom_ice *ice, unsigned int slot,
 			 const struct blk_crypto_key *blk_key)
 {
+	unsigned int dusize = blk_key->crypto_cfg.data_unit_size / 512;
 	struct device *dev = ice->dev;
 	union {
 		u8 bytes[AES_256_XTS_KEY_SIZE];
@@ -422,13 +484,18 @@ int qcom_ice_program_key(struct qcom_ice *ice, unsigned int slot,
 	for (i = 0; i < ARRAY_SIZE(key.words); i++)
 		__cpu_to_be32s(&key.words[i]);
 
+	/* Clear CFGE before programming the key. */
+	qcom_ice_writel(ice, 0, QCOM_ICE_REG_CRYPTOCFG(slot));
+
 	err = qcom_scm_ice_set_key(slot, key.bytes, AES_256_XTS_KEY_SIZE,
 				   QCOM_SCM_ICE_CIPHER_AES_256_XTS,
-				   blk_key->crypto_cfg.data_unit_size / 512);
+				   dusize);
 
 	memzero_explicit(&key, sizeof(key));
+	if (err)
+		return err;
 
-	return err;
+	return qcom_ice_enable_raw_key(ice, slot, dusize);
 }
 EXPORT_SYMBOL_GPL(qcom_ice_program_key);
 
@@ -560,6 +627,51 @@ int qcom_ice_import_key(struct qcom_ice *ice,
 }
 EXPORT_SYMBOL_GPL(qcom_ice_import_key);
 
+/**
+ * qcom_ice_scale_clk() - Scale ICE clock for DVFS-aware operations
+ * @ice: ICE driver data
+ * @target_freq: requested frequency in Hz
+ * @round_ceil: when true, selects nearest freq >= @target_freq;
+ *              otherwise, selects nearest freq <= @target_freq
+ *
+ * Selects an OPP frequency based on @target_freq and the rounding direction
+ * specified by @round_ceil, then programs it using dev_pm_opp_set_rate(),
+ * including any voltage or power-domain transitions handled by the OPP
+ * framework. Updates ice->core_clk_freq on success.
+ *
+ * Return: 0 on success; -EOPNOTSUPP if no OPP table; or error from
+ *         dev_pm_opp_set_rate()/OPP lookup.
+ */
+int qcom_ice_scale_clk(struct qcom_ice *ice, unsigned long target_freq,
+		       bool round_ceil)
+{
+	unsigned long ice_freq = target_freq;
+	struct dev_pm_opp *opp;
+	int ret;
+
+	if (!ice->has_opp)
+		return -EOPNOTSUPP;
+
+	if (round_ceil)
+		opp = dev_pm_opp_find_freq_ceil(ice->dev, &ice_freq);
+	else
+		opp = dev_pm_opp_find_freq_floor(ice->dev, &ice_freq);
+
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+	dev_pm_opp_put(opp);
+
+	ret = dev_pm_opp_set_rate(ice->dev, ice_freq);
+	if (ret) {
+		dev_err(ice->dev, "Unable to scale ICE clock rate\n");
+		return ret;
+	}
+	ice->core_clk_freq = ice_freq;
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_ice_scale_clk);
+
 static struct qcom_ice *qcom_ice_create(struct device *dev,
 					void __iomem *base)
 {
@@ -675,7 +787,12 @@ static struct qcom_ice *of_qcom_ice_get(struct device *dev)
 			return ice;
 	}
 
-	link = device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_SUPPLIER);
+	/*
+	 * Keep the domain of the standalone ICE on from the first access in the
+	 * host's probe. The host still sequences the ICE clocks around its reset.
+	 */
+	link = device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_SUPPLIER |
+			       DL_FLAG_PM_RUNTIME | DL_FLAG_RPM_ACTIVE);
 	if (!link) {
 		dev_err(&pdev->dev,
 			"Failed to create device link to consumer %s\n",
@@ -738,6 +855,7 @@ static int qcom_ice_probe(struct platform_device *pdev)
 	unsigned long phandle = pdev->dev.of_node->phandle;
 	struct qcom_ice *engine;
 	void __iomem *base;
+	int err;
 
 	guard(mutex)(&ice_mutex);
 
@@ -754,6 +872,49 @@ static int qcom_ice_probe(struct platform_device *pdev)
 		/* Store the error pointer for devm_of_qcom_ice_get() */
 		xa_store(&ice_handles, phandle, engine, GFP_KERNEL);
 		return PTR_ERR(engine);
+	}
+
+	err = devm_pm_opp_set_clkname(&pdev->dev, "core");
+	if (err && err != -ENOENT) {
+		dev_err(&pdev->dev, "Unable to set core clkname to OPP-table\n");
+		/* Store the error pointer for devm_of_qcom_ice_get() */
+		xa_store(&ice_handles, phandle, ERR_PTR(err), GFP_KERNEL);
+		return err;
+	}
+
+	/* OPP table is optional */
+	err = devm_pm_opp_of_add_table(&pdev->dev);
+	if (err && err != -ENODEV) {
+		dev_err(&pdev->dev, "Invalid OPP table in Device tree\n");
+		/* Store the error pointer for devm_of_qcom_ice_get() */
+		xa_store(&ice_handles, phandle, ERR_PTR(err), GFP_KERNEL);
+		return err;
+	}
+
+	/*
+	 * The OPP table is optional. devm_pm_opp_of_add_table() returns
+	 * -ENODEV when no OPP table is present in DT, which is not treated
+	 * as an error. Therefore, track successful OPP registration only
+	 * when err is not -ENODEV.
+	 */
+	if (err == -ENODEV)
+		dev_info(&pdev->dev, "ICE OPP table is not registered, please update your DT\n");
+	else
+		engine->has_opp = true;
+
+	/*
+	 * Store the core clock rate for suspend resume cycles,
+	 * against OPP aware DVFS operations. core_clk_freq will
+	 * have a valid value only for non-legacy bindings.
+	 */
+	engine->core_clk_freq = clk_get_rate(engine->core_clk);
+
+	/* Let genpd turn the shared domain off when the storage host is idle */
+	err = devm_pm_runtime_set_active_enabled(&pdev->dev);
+	if (err) {
+		/* Store the error pointer for devm_of_qcom_ice_get() */
+		xa_store(&ice_handles, phandle, ERR_PTR(err), GFP_KERNEL);
+		return err;
 	}
 
 	xa_store(&ice_handles, phandle, engine, GFP_KERNEL);

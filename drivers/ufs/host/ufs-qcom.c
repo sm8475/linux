@@ -217,15 +217,37 @@ static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
 				cap.sdus_mask * 512;
 	}
 
+	/* The controller starts at its highest clock rates, ICE has to keep up */
+	err = qcom_ice_scale_clk(ice, ULONG_MAX, false);
+	if (err && err != -EOPNOTSUPP)
+		return err;
+
 	hba->caps |= UFSHCD_CAP_CRYPTO;
 	hba->quirks |= UFSHCD_QUIRK_CUSTOM_CRYPTO_PROFILE;
 	return 0;
 }
 
-static inline int ufs_qcom_ice_resume(struct ufs_qcom_host *host)
+static int ufs_qcom_ice_resume(struct ufs_qcom_host *host)
 {
-	if (host->hba->caps & UFSHCD_CAP_CRYPTO)
-		return qcom_ice_resume(host->ice);
+	struct ufs_hba *hba = host->hba;
+	int err;
+
+	if (!(hba->caps & UFSHCD_CAP_CRYPTO))
+		return 0;
+
+	err = qcom_ice_resume(host->ice);
+	if (err)
+		return err;
+
+	/*
+	 * The power domain of ICE may have been off. If the link stayed up, no
+	 * controller reset follows that would program the keys again. Without
+	 * them, data would silently be encrypted wrongly.
+	 */
+	if (!ufshcd_is_link_off(hba)) {
+		ufs_qcom_ice_enable(host);
+		blk_crypto_reprogram_all_keys(&hba->crypto_profile);
+	}
 
 	return 0;
 }
@@ -306,6 +328,15 @@ static int ufs_qcom_ice_prepare_key(struct blk_crypto_profile *profile,
 	return qcom_ice_prepare_key(host->ice, lt_key, lt_key_size, eph_key);
 }
 
+static int ufs_qcom_ice_scale_clk(struct ufs_qcom_host *host, unsigned long target_freq,
+				  bool round_ceil)
+{
+	if (host->hba->caps & UFSHCD_CAP_CRYPTO)
+		return qcom_ice_scale_clk(host->ice, target_freq, round_ceil);
+
+	return 0;
+}
+
 static const struct blk_crypto_ll_ops ufs_qcom_crypto_ops = {
 	.keyslot_program	= ufs_qcom_ice_keyslot_program,
 	.keyslot_evict		= ufs_qcom_ice_keyslot_evict,
@@ -338,6 +369,12 @@ static inline int ufs_qcom_ice_suspend(struct ufs_qcom_host *host)
 
 static void ufs_qcom_config_ice_allocator(struct ufs_qcom_host *host)
 {
+}
+
+static int ufs_qcom_ice_scale_clk(struct ufs_qcom_host *host, unsigned long target_freq,
+				  bool round_ceil)
+{
+	return 0;
 }
 
 #endif
@@ -934,11 +971,11 @@ static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
 
 		/*
 		 * If we call hibern8 exit after this, we need to make sure that
-		 * device ref_clk is stable for at least 1us before the hibern8
+		 * device ref_clk is stable for at least 50us before the hibern8
 		 * exit command.
 		 */
 		if (enable)
-			udelay(1);
+			usleep_range(50, 60);
 
 		host->is_dev_ref_clk_enabled = enable;
 	}
@@ -1982,6 +2019,12 @@ static int ufs_qcom_clk_scale_notify(struct ufs_hba *hba, bool scale_up,
 
 
 		if (err) {
+			ufshcd_uic_hibern8_exit(hba);
+			return err;
+		}
+
+		err = ufs_qcom_ice_scale_clk(host, target_freq, !scale_up);
+		if (err && err != -EOPNOTSUPP) {
 			ufshcd_uic_hibern8_exit(hba);
 			return err;
 		}
