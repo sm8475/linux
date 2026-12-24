@@ -5944,16 +5944,13 @@ static int qmp_pcie_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 	return 0;
 }
 
-/*
- * The reference clock stays on because the link needs it in L1 substates, and
- * the pipe clock because turning it off here would also change its source.
- */
+/* The reference clock stays on because the link needs it in L1 substates. */
 static bool qmp_pcie_clk_stays_on(const struct clk_bulk_data *clk)
 {
 	return !strcmp(clk->id, "ref");
 }
 
-static int qmp_pcie_takeover(struct qmp_pcie *qmp, bool pipe_parked)
+static int qmp_pcie_takeover(struct qmp_pcie *qmp)
 {
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
 	int i, ret;
@@ -5970,15 +5967,11 @@ static int qmp_pcie_takeover(struct qmp_pcie *qmp, bool pipe_parked)
 			goto err_disable_clks;
 	}
 
-	if (pipe_parked) {
-		/* The source was moved to XO meanwhile. Select the PHY again. */
-		clk_bulk_disable_unprepare(qmp->num_pipe_clks, qmp->pipe_clks);
-		ret = clk_bulk_prepare_enable(qmp->num_pipe_clks, qmp->pipe_clks);
-		if (ret)
-			dev_err(qmp->dev, "failed to enable the pipe clock: %d\n", ret);
-	}
+	ret = clk_bulk_prepare_enable(qmp->num_pipe_clks, qmp->pipe_clks);
+	if (ret)
+		goto err_disable_clks;
 
-	return ret;
+	return 0;
 
 err_disable_clks:
 	while (i--)
@@ -5996,15 +5989,14 @@ static int qmp_pcie_notify_state(struct phy *phy, union phy_notify state)
 
 	switch (state.pcie_state) {
 	case PHY_PCIE_LINK_HANDOVER:
+		clk_bulk_disable_unprepare(qmp->num_pipe_clks, qmp->pipe_clks);
 		for (i = 0; i < ARRAY_SIZE(qmp_pciephy_clk_l); i++)
 			if (!qmp_pcie_clk_stays_on(&qmp->clks[i]))
 				clk_disable_unprepare(qmp->clks[i].clk);
 
 		return regulator_bulk_disable(qmp->cfg->num_vregs, qmp->vregs);
 	case PHY_PCIE_LINK_TAKEOVER:
-		return qmp_pcie_takeover(qmp, false);
-	case PHY_PCIE_LINK_TAKEOVER_PIPE_PARKED:
-		return qmp_pcie_takeover(qmp, true);
+		return qmp_pcie_takeover(qmp);
 	}
 
 	return -EINVAL;

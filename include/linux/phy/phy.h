@@ -67,7 +67,6 @@ enum phy_ufs_state {
 enum phy_pcie_state {
 	PHY_PCIE_LINK_HANDOVER,
 	PHY_PCIE_LINK_TAKEOVER,
-	PHY_PCIE_LINK_TAKEOVER_PIPE_PARKED,
 };
 
 union phy_notify {

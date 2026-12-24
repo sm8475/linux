@@ -165,6 +165,7 @@
 #define INT_ALL_LINK_DOWN			1
 #define PARF_INT_ALL_LINK_DOWN			BIT(INT_ALL_LINK_DOWN)
 #define PARF_INT_MSI_DEV_0_7			GENMASK(30, 23)
+#define PARF_INT_ALL_L1SUB_TIMEOUT		BIT(9)
 
 /* PARF_NO_SNOOP_OVERRIDE register fields */
 #define WR_NO_SNOOP_OVERRIDE_EN			BIT(1)
@@ -2470,9 +2471,9 @@ static int qcom_pcie_dev_stays_on(struct pci_dev *pdev, void *userdata)
 	return *stays_on;
 }
 
-static bool dsp_handover;
+static bool dsp_handover = true;
 module_param(dsp_handover, bool, 0644);
-MODULE_PARM_DESC(dsp_handover, "Let the audio DSP hold a link with a wakeup device in system sleep (default: off)");
+MODULE_PARM_DESC(dsp_handover, "Let the audio DSP hold a link with a wakeup device in system sleep (default: on)");
 
 /* Clocks from the PHY. It decides about them, see qmp_pcie_notify_state(). */
 static bool qcom_pcie_is_pipe_clk(const struct clk_bulk_data *clk)
@@ -2481,12 +2482,22 @@ static bool qcom_pcie_is_pipe_clk(const struct clk_bulk_data *clk)
 	       !strcmp(clk->id, "phy_pipe");
 }
 
+/*
+ * The mux behind the pipe clock stays with the PHY in a hand-over. The link is
+ * still active then, and the DSP moves the mux itself if it needs to.
+ */
+static bool qcom_pcie_is_pipe_mux(const struct clk_bulk_data *clk)
+{
+	return !strcmp(clk->id, "pipe_mux");
+}
+
 static int qcom_pcie_enable_clks(struct qcom_pcie_resources_2_7_0 *res, bool pipe)
 {
 	int i, ret;
 
 	for (i = 0; i < res->num_clks; i++) {
-		if (qcom_pcie_is_pipe_clk(&res->clks[i]) != pipe)
+		if (qcom_pcie_is_pipe_mux(&res->clks[i]) ||
+		    qcom_pcie_is_pipe_clk(&res->clks[i]) != pipe)
 			continue;
 		ret = clk_prepare_enable(res->clks[i].clk);
 		if (ret)
@@ -2497,10 +2508,26 @@ static int qcom_pcie_enable_clks(struct qcom_pcie_resources_2_7_0 *res, bool pip
 
 err_disable:
 	while (i--)
-		if (qcom_pcie_is_pipe_clk(&res->clks[i]) == pipe)
+		if (!qcom_pcie_is_pipe_mux(&res->clks[i]) &&
+		    qcom_pcie_is_pipe_clk(&res->clks[i]) == pipe)
 			clk_disable_unprepare(res->clks[i].clk);
 
 	return ret;
+}
+
+/* The DSP moved the mux to XO. The clock framework does not know, so toggle it. */
+static int qcom_pcie_select_pipe_mux(struct qcom_pcie_resources_2_7_0 *res)
+{
+	int i;
+
+	for (i = 0; i < res->num_clks; i++) {
+		if (!qcom_pcie_is_pipe_mux(&res->clks[i]))
+			continue;
+		clk_disable(res->clks[i].clk);
+		return clk_enable(res->clks[i].clk);
+	}
+
+	return 0;
 }
 
 static int qcom_pcie_phy_notify(struct qcom_pcie *pcie, enum phy_pcie_state state)
@@ -2528,16 +2555,28 @@ static int qcom_pcie_handover(struct qcom_pcie *pcie)
 	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
 	struct device *dev = pcie->pci->dev;
 	int rc = pci_domain_nr(pcie->pci->pp.bridge->bus);
-	int ret;
+	int i, ret;
+	u32 val;
 
 	ret = qcom_pcie_drv_enable(rc);
 	if (ret)
 		return ret;
 
+	/*
+	 * The DSP lets the link go when this event tells it that the link has been
+	 * in an L1 substate for a while. It sets the timer, but not the mask.
+	 */
+	val = readl(pcie->parf + PARF_INT_ALL_MASK);
+	writel(val | PARF_INT_ALL_L1SUB_TIMEOUT, pcie->parf + PARF_INT_ALL_MASK);
+	/* The clocks go off next, so the write must have arrived */
+	readl(pcie->parf + PARF_INT_ALL_MASK);
+
 	WRITE_ONCE(pcie->pci->pp.cfg_blocked, true);
 	pcie->handed_over = true;
 
-	clk_bulk_disable_unprepare(res->num_clks, res->clks);
+	for (i = res->num_clks - 1; i >= 0; i--)
+		if (!qcom_pcie_is_pipe_mux(&res->clks[i]))
+			clk_disable_unprepare(res->clks[i].clk);
 
 	ret = qcom_pcie_phy_notify(pcie, PHY_PCIE_LINK_HANDOVER);
 	if (ret)
@@ -2590,13 +2629,21 @@ static int qcom_pcie_takeover(struct qcom_pcie *pcie)
 	if (ret)
 		goto err;
 
+	/* The event is of no use here and would come every time the link rests */
+	val = readl(pcie->parf + PARF_INT_ALL_MASK);
+	writel(val & ~PARF_INT_ALL_L1SUB_TIMEOUT, pcie->parf + PARF_INT_ALL_MASK);
+
 	/* The DSP leaves this set if the pipe clock does not run from the PHY. */
 	val = readl(pcie->parf + PARF_CLKREQ_OVERRIDE);
 	pipe_parked = val & CLKREQ_IN_ENABLE;
 
-	ret = qcom_pcie_phy_notify(pcie, pipe_parked ?
-				   PHY_PCIE_LINK_TAKEOVER_PIPE_PARKED :
-				   PHY_PCIE_LINK_TAKEOVER);
+	if (pipe_parked) {
+		ret = qcom_pcie_select_pipe_mux(res);
+		if (ret)
+			goto err;
+	}
+
+	ret = qcom_pcie_phy_notify(pcie, PHY_PCIE_LINK_TAKEOVER);
 	if (ret)
 		goto err;
 
