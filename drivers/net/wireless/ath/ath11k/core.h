@@ -1023,13 +1023,12 @@ struct ath11k_base {
 	u8 new_alpha2[3];
 	struct workqueue_struct *workqueue_aux;
 	struct work_struct reset_work;
-	atomic_t reset_count;
 	atomic_t recovery_count;
 	atomic_t recovery_start_count;
 	/* radios that were running and have to be restarted after a reset */
 	int num_recovering;
 	bool is_reset;
-	struct completion reset_complete;
+	wait_queue_head_t reset_wait;
 	struct completion reconfigure_complete;
 	struct completion recovery_start;
 	/* continuous recovery fail count */

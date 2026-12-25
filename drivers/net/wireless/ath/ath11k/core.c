@@ -2523,11 +2523,11 @@ static void ath11k_core_post_reconfigure_recovery(struct ath11k_base *ab)
 
 void ath11k_core_reset_done(struct ath11k_base *ab)
 {
-	atomic_dec(&ab->reset_count);
-	complete(&ab->reset_complete);
-	ab->is_reset = false;
 	atomic_set(&ab->fail_cont_count, 0);
 	pm_relax(ab->dev);
+	/* Publish cleanup before another reset starts. */
+	smp_store_release(&ab->is_reset, false);
+	wake_up(&ab->reset_wait);
 	ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset success\n");
 }
 
@@ -2556,10 +2556,16 @@ static void ath11k_core_restart(struct work_struct *work)
 	complete(&ab->restart_completed);
 }
 
+static bool ath11k_core_resetting(struct ath11k_base *ab)
+{
+	/* Pair with ath11k_core_reset_done(). */
+	return smp_load_acquire(&ab->is_reset);
+}
+
 static void ath11k_core_reset(struct work_struct *work)
 {
 	struct ath11k_base *ab = container_of(work, struct ath11k_base, reset_work);
-	int reset_count, fail_cont_count;
+	int fail_cont_count;
 	long time_left;
 
 	if (!(test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags))) {
@@ -2581,24 +2587,12 @@ static void ath11k_core_reset(struct work_struct *work)
 	    time_before(jiffies, ab->reset_fail_timeout))
 		return;
 
-	reset_count = atomic_inc_return(&ab->reset_count);
-
-	if (reset_count > 1) {
-		/* Sometimes it happened another reset worker before the previous one
-		 * completed, then the second reset worker will destroy the previous one,
-		 * thus below is to avoid that.
-		 */
-		ath11k_warn(ab, "already resetting count %d\n", reset_count);
-
-		reinit_completion(&ab->reset_complete);
-		time_left = wait_for_completion_timeout(&ab->reset_complete,
-							ATH11K_RESET_TIMEOUT_HZ);
-
-		if (time_left) {
-			ath11k_dbg(ab, ATH11K_DBG_BOOT, "to skip reset\n");
-			atomic_dec(&ab->reset_count);
+	if (ath11k_core_resetting(ab)) {
+		time_left = wait_event_timeout(ab->reset_wait,
+					       !ath11k_core_resetting(ab),
+					       ATH11K_RESET_TIMEOUT_HZ);
+		if (time_left)
 			return;
-		}
 
 		ab->reset_fail_timeout = jiffies + ATH11K_RESET_FAIL_TIMEOUT_HZ;
 		/* Record the continuous recovery fail count when recovery failed*/
@@ -2607,7 +2601,7 @@ static void ath11k_core_reset(struct work_struct *work)
 
 	ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset starting\n");
 
-	ab->is_reset = true;
+	WRITE_ONCE(ab->is_reset, true);
 	atomic_set(&ab->recovery_count, 0);
 	reinit_completion(&ab->recovery_start);
 	atomic_set(&ab->recovery_start_count, 0);
@@ -2794,7 +2788,7 @@ struct ath11k_base *ath11k_core_alloc(struct device *dev, size_t priv_size,
 	mutex_init(&ab->tbl_mtx_lock);
 	spin_lock_init(&ab->base_lock);
 	mutex_init(&ab->vdev_id_11d_lock);
-	init_completion(&ab->reset_complete);
+	init_waitqueue_head(&ab->reset_wait);
 	init_completion(&ab->reconfigure_complete);
 	init_completion(&ab->recovery_start);
 
