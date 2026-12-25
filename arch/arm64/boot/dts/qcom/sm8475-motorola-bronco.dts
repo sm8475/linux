@@ -1974,12 +1974,8 @@
 	// /delete-property/ snps,dis-u1-entry-quirk;
 	// /delete-property/ snps,dis-u2-entry-quirk;
 
-	/*
-	 * TODO: host mode. With the role switch, every message about the cable restarts the
-	 * device side and drops the gadget that user space set up.
-	 */
-	dr_mode = "peripheral";
-	/delete-property/ usb-role-switch;
+	dr_mode = "otg";
+	role-switch-default-mode = "peripheral";
 };
 
 &usb_1_dwc3_hs {
