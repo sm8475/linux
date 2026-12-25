@@ -70,6 +70,7 @@ msm_fence_context_alloc(struct drm_device *dev, volatile uint32_t *fenceptr,
 	kthread_init_work(&fctx->deadline_work, deadline_work);
 
 	fctx->next_deadline = ktime_get();
+	fctx->next_deadline_fence = fctx->last_fence;
 
 	return fctx;
 }
@@ -142,8 +143,8 @@ static void msm_fence_set_deadline(struct dma_fence *fence, ktime_t deadline)
 	if (ktime_after(now, fctx->next_deadline) ||
 			ktime_before(deadline, fctx->next_deadline)) {
 		fctx->next_deadline = deadline;
-		fctx->next_deadline_fence =
-			max(fctx->next_deadline_fence, (uint32_t)fence->seqno);
+		if (fence_after(fence->seqno, fctx->next_deadline_fence))
+			fctx->next_deadline_fence = fence->seqno;
 
 		/*
 		 * Set timer to trigger boost 3ms before deadline, or
