@@ -346,6 +346,7 @@ static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t
 	unsigned long left;
 	int ret;
 
+	lockdep_assert_held(&battmgr->lock);
 	reinit_completion(&battmgr->ack);
 
 	battmgr->error = 0;
@@ -1385,7 +1386,7 @@ static void qcom_battmgr_sc8280xp_callback(struct qcom_battmgr *battmgr,
 		break;
 	default:
 		dev_warn(battmgr->dev, "unknown message %#x\n", opcode);
-		break;
+		return;
 	}
 
 	complete(&battmgr->ack);
@@ -1589,7 +1590,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 		break;
 	default:
 		dev_warn(battmgr->dev, "unknown message %#x\n", opcode);
-		break;
+		return;
 	}
 
 out_complete:
@@ -1621,7 +1622,9 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	};
 	int ret;
 
+	mutex_lock(&battmgr->lock);
 	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
+	mutex_unlock(&battmgr->lock);
 	if (ret)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
 }
