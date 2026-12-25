@@ -1210,7 +1210,12 @@ static irqreturn_t qcom_geni_serial_isr(int isr, void *dev)
 	struct tty_port *tport = &uport->state->port;
 	struct qcom_geni_serial_port *port = to_dev_port(uport);
 
-	if (uport->suspended)
+	/*
+	 * uart_suspend_port() marks the port suspended before shutdown() disables
+	 * the interrupt. Data received in between must still be acknowledged, or
+	 * the level interrupt stays asserted until the core disables it for good.
+	 */
+	if (uport->suspended && uart_console(uport))
 		return IRQ_NONE;
 
 	uart_port_lock(uport);
