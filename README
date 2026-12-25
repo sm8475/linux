@@ -1,3 +1,7 @@
+This kernel tree is EXPERIMENTAL with changes that are tested but has not been verified how they will act in the long run. So please treat this repo as a starting point and with care. Patches are written by LLM.
+
+--------
+
 Linux kernel
 ============
 
